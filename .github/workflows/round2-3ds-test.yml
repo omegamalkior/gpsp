@@ -24,8 +24,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: original-azahar, ref: 5819380c2ffb0900219d700a382ee68c464ebb99, azahar: 1 }
-          - { name: round2-azahar,   ref: pr/all-combined, azahar: 1 }
+          - { name: gpsp-original-az, ref: 5819380c2ffb0900219d700a382ee68c464ebb99, azahar: 1 }
+          - { name: gpsp-round2-az,   ref: pr/all-combined, azahar: 1 }
           - { name: round2-release,  ref: pr/all-combined, azahar: 0 }
     steps:
     - name: Build (${{ matrix.name }})
