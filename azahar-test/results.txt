@@ -1,0 +1,35 @@
+gpSP round 2 (v2.0) vs stock gpSP - test Azahar, 2026-12-04
+=============================================================
+
+Game: Metroid Fusion, 6000 frames per run, scripted button presses.
+Builds: RetroArch master c6ec78e (2026-12-04) + test harness.
+  stock gpSP    = libretro/gpsp 5819380 (still the newest official gpSP)
+  round 2       = omegamalkior/gpsp pr/all-combined a70c925 (the v2.0 release)
+Dynarec was on in every run (logged).
+
+Speed (3DS CPU work per frame, core only, frames 601-6000, lower is better)
+  stock gpSP    run 1  1,628,319   run 2  1,626,864   avg 1,627,592
+  round 2       run 1  1,512,644   run 2  1,512,027   avg 1,512,336
+  => round 2 does 7.1% less work. Run-to-run noise: 0.1%.
+  (The simulator estimate for Fusion was 9.1-9.4%.)
+
+Picture: 21 of 21 saved frames identical to stock gpSP (every 300 frames).
+  Stock run 1 = stock run 2 and round 2 run 1 = round 2 run 2 (deterministic).
+
+Caveats
+  - Azahar counts emulated CPU work. It does not model the real 3DS CPU
+    caches or branch prediction, so this is not real-3DS speed.
+  - The scripted input stays in the intro (ship flight, cutscenes) for all
+    6000 frames: this covers boot + intro, not in-game play.
+  - The Azahar builds keep the code cache in normal memory and flush it with
+    Luma's svc 0x93, because Azahar lacks the real 3DS path (svchax). The
+    release CIA uses the real path; that path was not run here.
+
+Files
+  gpSP round 2 (RetroArch 3DS).cia / .3dsx   release build, current RetroArch,
+                                             same title ID as official gpSP
+  builds\                                     all builds + SHA256SUMS
+  test output\                                logs, raw frames, PNG samples
+  run_round2_test.ps1, compare_frames.py      rerun: powershell -File run_round2_test.ps1
+Build job: github.com/omegamalkior/gpsp branch round2-3ds-test
+Harness:   github.com/omegamalkior/RetroArch branch gpsp-round2-3ds-test
