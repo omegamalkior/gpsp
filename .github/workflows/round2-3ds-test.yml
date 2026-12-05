@@ -1,0 +1,72 @@
+name: Round 2 3DS test builds
+
+# Test-only (not for upstream). Builds RetroArch 3DS from current
+# libretro/RetroArch master plus the Azahar test harness
+# (omegamalkior/RetroArch branch gpsp-round2-3ds-test) with:
+#  - original-azahar: stock gpSP 5819380, Azahar test build
+#  - round2-azahar:   pr/all-combined, Azahar test build
+#  - round2-release:  pr/all-combined, plain release CIA (no harness,
+#                     plain libretro/RetroArch master)
+
+on:
+  push:
+    branches: [round2-3ds-test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: original-azahar, ref: 5819380c2ffb0900219d700a382ee68c464ebb99, azahar: 1 }
+          - { name: round2-azahar,   ref: pr/all-combined, azahar: 1 }
+          - { name: round2-release,  ref: pr/all-combined, azahar: 0 }
+    steps:
+    - name: Build (${{ matrix.name }})
+      run: |
+        mkdir -p out
+        cat > build.sh <<'SCRIPT'
+        set -e
+        git config --global --add safe.directory '*'
+        if [ "$AZAHAR" = "1" ]; then
+          git clone -q --depth 1 -b gpsp-round2-3ds-test https://github.com/omegamalkior/RetroArch.git /tmp/ra
+        else
+          git clone -q --depth 1 https://github.com/libretro/RetroArch.git /tmp/ra
+        fi
+        git clone -q https://github.com/omegamalkior/gpsp.git /tmp/gpsp
+        cd /tmp/gpsp
+        git checkout -q "$REF"
+        git log -1 --format='gpSP %H %s' > /w/out/gpsp_$NAME.info.txt
+        if [ "$AZAHAR" = "1" ]; then
+          python3 /tmp/ra/.github/gpsp-test/azahar_variant.py .
+        fi
+        git diff --stat
+        make platform=ctr -j$(getconf _NPROCESSORS_ONLN)
+        cd /tmp/ra
+        git log -1 --format='RetroArch %H %s' >> /w/out/gpsp_$NAME.info.txt
+        cp /tmp/gpsp/gpsp_libretro_ctr.a libretro_ctr.a
+        if [ "$AZAHAR" = "1" ]; then
+          make -f Makefile.ctr -j$(getconf _NPROCESSORS_ONLN) USE_CTRULIB_2=1 LIBRETRO=gpsp \
+            GPSP_AZAHAR_TEST=1 GPSP_TEST_VARIANT=$NAME APP_USE_SVCHAX=0
+        else
+          make -f Makefile.ctr -j$(getconf _NPROCESSORS_ONLN) LIBRETRO=gpsp
+        fi
+        cp retroarch_3ds.3dsx /w/out/gpsp_$NAME.3dsx
+        cp retroarch_3ds.cia /w/out/gpsp_$NAME.cia
+        cp retroarch_3ds.smdh /w/out/gpsp_$NAME.smdh 2>/dev/null || true
+        cat /w/out/gpsp_$NAME.info.txt
+        SCRIPT
+        docker run --rm --user root -v "$PWD:/w" -w /w \
+          -e REF="${{ matrix.ref }}" -e AZAHAR=${{ matrix.azahar }} -e NAME=${{ matrix.name }} \
+          reallibretroretroarch/libretro-build-devkitpro:latest bash /w/build.sh
+        cd out && sha256sum * > SHA256SUMS_${{ matrix.name }}.txt && ls -la
+    - uses: actions/upload-artifact@v4
+      with:
+        name: gpsp-${{ matrix.name }}
+        path: out/
