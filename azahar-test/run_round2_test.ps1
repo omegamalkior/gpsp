@@ -1,4 +1,6 @@
-# gpSP round 2 vs stock gpSP in the separate test Azahar (on a hidden desktop).
+# gpSP round 2 vs stock gpSP in gpSP's own portable test Azahar
+# ("Azahar-RA3DS-Test (3DS gpSP chat)", own user folder), on a hidden desktop.
+# Never touches the main Azahar or the other cores' test copies.
 # Boots Metroid Fusion with scripted input for 6000 frames per run, records
 # 3DS CPU work per frame (emulated ARM11 ticks, core only) and dumps a frame
 # every 300 frames. Each variant runs $Runs times, alternating.
@@ -6,7 +8,7 @@
 param([int]$Runs = 2)
 $ErrorActionPreference = 'Stop'
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
-$testaz = Join-Path (Split-Path -Parent $here) 'Azahar3DSTest'
+$testaz = Join-Path (Split-Path -Parent $here) 'Azahar-RA3DS-Test (3DS gpSP chat)'
 $az     = Join-Path $testaz 'azahar.exe'
 $e2e    = Join-Path $testaz 'AppData\sdmc\retroarch\e2e'
 $rom    = 'sdmc:/roms/gba/metroid_fusion.gba'
@@ -34,7 +36,7 @@ public static class HiddenDesk {
   static IntPtr desk = IntPtr.Zero;
   public static void Close() { if (desk != IntPtr.Zero) { CloseDesktop(desk); desk = IntPtr.Zero; } }
   public static int Start(string exe, string args, string dir) {
-    const string name = "ClaudeHiddenTest";
+    const string name = "ClaudeGpspTest";
     Close();
     desk = CreateDesktopW(name, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero);
     if (desk == IntPtr.Zero)
@@ -50,12 +52,9 @@ public static class HiddenDesk {
 '@
 
 function Run-One($v, $n) {
-  # The test Azahar is shared with other tests: wait (up to 1 hour) until it is free
-  $wait = (Get-Date).AddMinutes(60)
-  while (Get-Process -Name azahar -ErrorAction SilentlyContinue) {
-    if ((Get-Date) -gt $wait) { throw 'The test Azahar stayed busy for an hour. Not starting.' }
-    Write-Host 'Test Azahar is busy (another test), waiting ...'
-    Start-Sleep -Seconds 20
+  # Only gpSP's own copy matters; other cores' Azahar copies may run at the same time
+  if (Get-Process -Name azahar -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $az }) {
+    throw "gpSP's test Azahar is already running. Not starting."
   }
   $out = Join-Path $e2e ('out_' + $v)
   if (Test-Path $out) { Remove-Item -Recurse -Force $out }
