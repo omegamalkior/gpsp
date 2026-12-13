@@ -428,12 +428,18 @@ static INLINE void libretro_set_core_options(retro_environment_t environ_cb)
 #if defined(_3DS) && (HAVE_DYNAREC)
    if(!__ctr_svchax)
    {
-      /* Critical error - dynarec is force
-       * disabled, so remove 'gpsp_drc' option */
-      option_defs_us[2].key           = NULL;
-      option_defs_us[2].desc          = NULL;
-      option_defs_us[2].info          = NULL;
-      option_defs_us[2].default_value = NULL;
+      /* A NULL key ends the entire list. Close the gap instead, including
+       * the sentinel, and allow the frontend to register options again. */
+      size_t count = sizeof(option_defs_us) / sizeof(option_defs_us[0]);
+      for (size_t i = 0; i + 1 < count && option_defs_us[i].key; i++)
+      {
+         if (strcmp(option_defs_us[i].key, "gpsp_drc") == 0)
+         {
+            memmove(&option_defs_us[i], &option_defs_us[i + 1],
+                  (count - i - 1) * sizeof(option_defs_us[0]));
+            break;
+         }
+      }
    }
 #endif
 
