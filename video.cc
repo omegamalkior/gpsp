@@ -1767,8 +1767,10 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
       bool do_blend    = (pixpair & 0x04000200) == 0x04000200;
       if ((st_objs && force_blend) || (do_blend && bldtype == BLEND_ONLY)) {
         // Top pixel is 1st target, pixel below is 2nd target. Blend!
-        u16 p1 = palette_ram_converted[(pixpair >>  0) & 0x1FF];
-        u16 p2 = palette_ram_converted[(pixpair >> 16) & 0x1FF];
+        // Mask aligned byte offsets so ARM can fold each shift into AND.
+        const u8 *pal = (const u8 *)palette_ram_converted;
+        u32 p1 = *(const u16 *)(pal + ((pixpair << 1) & 0x3FE));
+        u32 p2 = *(const u16 *)(pal + ((pixpair >> 15) & 0x3FE));
         u32 p1e = (p1 | (p1 << 16)) & BLND_MSK;
         u32 p2e = (p2 | (p2 << 16)) & BLND_MSK;
         u32 pfe = (((p1e * blend_a) + (p2e * blend_b)) >> 4);
@@ -1806,8 +1808,10 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
       bool force_blend = (pixpair & 0x04000800) == 0x04000800;
       if ((st_objs && force_blend) || (do_blend && bldtype == BLEND_ONLY)) {
         // Top pixel is 1st target, pixel below is 2nd target. Blend!
-        u16 p1 = palette_ram_converted[(pixpair >>  0) & 0x1FF];
-        u16 p2 = palette_ram_converted[(pixpair >> 16) & 0x1FF];
+        // Mask aligned byte offsets so ARM can fold each shift into AND.
+        const u8 *pal = (const u8 *)palette_ram_converted;
+        u32 p1 = *(const u16 *)(pal + ((pixpair << 1) & 0x3FE));
+        u32 p2 = *(const u16 *)(pal + ((pixpair >> 15) & 0x3FE));
         u32 p1e = (p1 | (p1 << 16)) & BLND_MSK;
         u32 p2e = (p2 | (p2 << 16)) & BLND_MSK;
         u32 pfe = (((p1e * blend_a) + (p2e * blend_b)) >> 4) & BLND_MSK;
@@ -2066,7 +2070,11 @@ static void render_w_effects(
       bool some_1st_tgt = (read_ioreg(REG_BLDCNT) & 0x003F) != 0;
       bool some_2nd_tgt = (read_ioreg(REG_BLDCNT) & 0x3F00) != 0;
       // If 1st target is 100% opacity and 2nd is 0%, just render regularly.
-      bool non_trns_tgt = (read_ioreg(REG_BLDALPHA) & 0x1F1F) != 0x001F;
+      // EVA clamps to 16 for all values 16..31. With EVB zero even
+      // semi-transparent objects return the unmodified top color.
+      bool non_trns_tgt = (read_ioreg(REG_BLDALPHA) & 0x1F10) != 0x0010;
+      if (!non_trns_tgt)
+        obj_blend = false;
       if (some_1st_tgt && some_2nd_tgt && non_trns_tgt) {
         u32 tmp_buf[240];
         renderers->stacked(start, end, tmp_buf, enable_flags);
