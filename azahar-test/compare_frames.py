@@ -40,6 +40,13 @@ for name in sorted(fa | fb, key=lambda s: int(s[1:].split('_')[0])):
         continue
     da = open(os.path.join(root, a, name), 'rb').read()
     db = open(os.path.join(root, b, name), 'rb').read()
+    w, h = map(int, name[:-4].split('_')[1].split('x'))
+    expected = w * h * 2
+    if w <= 0 or h <= 0 or len(da) != expected or len(db) != expected:
+        print('%-22s INVALID RGB565 (expected %d bytes, got %d and %d)' %
+              (name, expected, len(da), len(db)))
+        diff += 1
+        continue
     if da == db:
         same += 1
         print('%-22s same' % name)
@@ -48,7 +55,6 @@ for name in sorted(fa | fb, key=lambda s: int(s[1:].split('_')[0])):
         n = sum(1 for i in range(0, len(da), 2) if da[i:i + 2] != db[i:i + 2])
         print('%-22s DIFFERENT (%d pixels)' % (name, n))
     if name.split('_')[0][1:] in pngs:
-        w, h = map(int, name[:-4].split('_')[1].split('x'))
         for run, d in ((a, da), (b, db)):
             png(os.path.join(root, '%s_%s.png' % (run, name[:-4])), w, h, d)
 print('frames same: %d of %d' % (same, same + diff))
