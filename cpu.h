@@ -129,6 +129,9 @@ void function_cc execute_store_u32(u32 address, u32 source);
 void function_cc execute_store_aligned_u32(u32 address, u32 source);
 u32 execute_arm_translate(u32 cycles);
 void init_translater(void);
+#if defined(_3DS) && defined(HAVE_DYNAREC)
+bool ctr_translation_caches_ready(void);
+#endif
 
 bool cpu_check_savestate(const u8 *src);
 unsigned cpu_write_savestate(u8* dst);

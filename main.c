@@ -116,6 +116,8 @@ void init_main(void)
   /* No cache was mapped: the dynarec is pinned off and its state must
    * not be touched (init_emitter emits the BIOS SWI entry point). */
   if (rom_translation_cache)
+#elif defined(_3DS)
+  if (ctr_translation_caches_ready())
 #endif
   {
     init_dynarec_caches();

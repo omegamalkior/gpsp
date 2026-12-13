@@ -45,6 +45,11 @@ int32_t svcDuplicateHandle(uint32_t* out, uint32_t original);
 int32_t svcCloseHandle(uint32_t handle);
 int32_t svcControlProcessMemory(uint32_t process, void* addr0, void* addr1, uint32_t size, uint32_t type, uint32_t perm);
 static int translation_caches_inited = 0;
+
+bool ctr_translation_caches_ready(void)
+{
+   return translation_caches_inited != 0;
+}
 #endif
 #endif
 
@@ -635,22 +640,44 @@ void retro_init(void)
    {
       uint32_t currentHandle;
       check_rosalina();
-      
-      rom_translation_cache_ptr  = memalign(0x1000, ROM_TRANSLATION_CACHE_SIZE);
-      ram_translation_cache_ptr  = memalign(0x1000, RAM_TRANSLATION_CACHE_SIZE);
+      rom_translation_cache_ptr = memalign(0x1000, ROM_TRANSLATION_CACHE_SIZE);
+      ram_translation_cache_ptr = memalign(0x1000, RAM_TRANSLATION_CACHE_SIZE);
 
-      svcDuplicateHandle(&currentHandle, 0xFFFF8001);
-      svcControlProcessMemory(currentHandle,
-                              rom_translation_cache, rom_translation_cache_ptr,
-                              ROM_TRANSLATION_CACHE_SIZE, MEMOP_MAP, 0b111);
-      svcControlProcessMemory(currentHandle,
-                              ram_translation_cache, ram_translation_cache_ptr,
-                              RAM_TRANSLATION_CACHE_SIZE, MEMOP_MAP, 0b111);
-      svcCloseHandle(currentHandle);
-      rom_translation_ptr = rom_translation_cache;
-      ram_translation_ptr = ram_translation_cache;
-      ctr_flush_invalidate_cache();
-      translation_caches_inited = 1;
+      if (rom_translation_cache_ptr && ram_translation_cache_ptr &&
+          svcDuplicateHandle(&currentHandle, 0xFFFF8001) == 0)
+      {
+         if (svcControlProcessMemory(currentHandle,
+                  rom_translation_cache, rom_translation_cache_ptr,
+                  ROM_TRANSLATION_CACHE_SIZE, MEMOP_MAP, 0b111) == 0)
+         {
+            if (svcControlProcessMemory(currentHandle,
+                     ram_translation_cache, ram_translation_cache_ptr,
+                     RAM_TRANSLATION_CACHE_SIZE, MEMOP_MAP, 0b111) == 0)
+            {
+               rom_translation_ptr = rom_translation_cache;
+               ram_translation_ptr = ram_translation_cache;
+               ctr_flush_invalidate_cache();
+               translation_caches_inited = 1;
+            }
+            else if (svcControlProcessMemory(currentHandle,
+                        rom_translation_cache, rom_translation_cache_ptr,
+                        ROM_TRANSLATION_CACHE_SIZE, MEMOP_UNMAP, 0b111) != 0)
+            {
+               /* Do not release pages that are still aliased. */
+               rom_translation_cache_ptr = NULL;
+            }
+         }
+         svcCloseHandle(currentHandle);
+      }
+
+      if (!translation_caches_inited)
+      {
+         free(rom_translation_cache_ptr);
+         free(ram_translation_cache_ptr);
+         rom_translation_cache_ptr = ram_translation_cache_ptr = NULL;
+         if (log_cb)
+            log_cb(RETRO_LOG_WARN, "Translation cache unavailable, using interpreter.\n");
+      }
    }
   #elif defined(VITA)
    if(!translation_caches_inited){
@@ -932,30 +959,28 @@ static void check_variables(bool started_from_load)
    bool post_process_mix_prev;
 
 #ifdef HAVE_DYNAREC
+   int prevvalue = dynarec_enable;
    var.key = "gpsp_drc";
    var.value = NULL;
-
-   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
-   {
-      int prevvalue = dynarec_enable;
-      if (strcmp(var.value, "disabled") == 0)
-         dynarec_enable = 0;
-      else if (strcmp(var.value, "enabled") == 0)
-         dynarec_enable = 1;
-
-      /* Flush dynarec cache to ensure we do not execute old code */
-      if (dynarec_enable != prevvalue)
-         flush_dynarec_caches();
-   }
-   else
+   if (!environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) || !var.value ||
+       strcmp(var.value, "enabled") == 0)
       dynarec_enable = 1;
+   else if (strcmp(var.value, "disabled") == 0)
+      dynarec_enable = 0;
 
 #if defined(MMAP_JIT_CACHE)
    /* Without a translation cache the dynarec cannot run; pin the
     * interpreter regardless of the core option. */
    if (!rom_translation_cache)
       dynarec_enable = 0;
+#elif defined(_3DS)
+   /* Missing options and old profiles can both request the dynarec. */
+   if (!ctr_translation_caches_ready())
+      dynarec_enable = 0;
 #endif
+
+   if (dynarec_enable != prevvalue)
+      flush_dynarec_caches();
 #else
    dynarec_enable = 0;
 #endif
