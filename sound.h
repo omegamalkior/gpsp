@@ -29,6 +29,8 @@
  * GBA_SOUND_FREQUENCY (which stays the compile-time maximum, used for
  * buffer sizing). */
 extern u32 sound_frequency;
+extern float audio_samples_accumulator;
+unsigned sound_write_pending(u8 *dst, unsigned capacity);
 extern u32 sound_freq_bits;
 
 /* PSG frequency steps in 16.16 sample-index units for the current rate.

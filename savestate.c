@@ -181,6 +181,10 @@ void gba_save_state(void* dst)
   wrptr += memory_write_savestate(wrptr);
   wrptr += sound_write_savestate(wrptr);
 
+  // Keep the fixed state size and leave room for zpadding and the terminator.
+  if (wrptr - stptr < GBA_STATE_MEM_SIZE - 16)
+    wrptr += sound_write_pending(wrptr, GBA_STATE_MEM_SIZE - 16 - (wrptr - stptr));
+
   // The padding space is pushed into a padding field for easy parsing
   {
     unsigned padsize = GBA_STATE_MEM_SIZE - (wrptr - stptr);

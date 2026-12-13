@@ -23,6 +23,7 @@
 direct_sound_struct direct_sound_channel[2];
 gbc_sound_struct gbc_sound_channel[4];
 
+float audio_samples_accumulator = 0.0f;
 u32 sound_frequency = GBA_SOUND_FREQUENCY;
 u32 sound_freq_bits = 16;
 
@@ -610,6 +611,27 @@ void init_sound()
 }
 
 
+static bool sound_check_pending(const u8 *src, const u8 *snddoc)
+{
+  const u8 *p = bson_find_key(src, "mix-v1");
+  const u8 *end = src + GBA_STATE_MEM_SIZE;
+  u32 size, count, base, index;
+  if (!p)
+    return true;  // Legacy state: start with silence and zero phase.
+  if (!bson_contains_key(src, "mix-v1", BSON_TYPE_BIN) || p > end - 13)
+    return false;
+  size = bson_read_u32(p);
+  if (size < 8 || (size & 3) || size > (u32)(end - p - 5) || p[4] != 0)
+    return false;
+  count = (size - 8) / 4;
+  if (!bson_read_int32(snddoc, "buf-base", &base) ||
+      !bson_read_int32(snddoc, "gbc-buf-idx", &index) ||
+      count >= BUFFER_SIZE || count < ((index - base) & BUFFER_SIZE_MASK))
+    return false;
+  // Only non-negative IEEE-754 fractions in [0,1).
+  return bson_read_u32(p + 9) < 0x3f800000u;
+}
+
 bool sound_check_savestate(const u8 *src)
 {
   static const char *gvars[] = {
@@ -627,7 +649,7 @@ bool sound_check_savestate(const u8 *src)
     "len-status", "len-ticks", "noise-type", "sample-tbl"
   };
 
-  int i;
+  int i, j;
   const u8 *snddoc = bson_find_key(src, "sound");
   if (!snddoc)
     return false;
@@ -646,8 +668,8 @@ bool sound_check_savestate(const u8 *src)
     if (!sndchan)
       return false;
 
-    for (i = 0; i < sizeof(dsvars)/sizeof(dsvars[0]); i++)
-      if (!bson_contains_key(sndchan, dsvars[i], BSON_TYPE_INT32))
+    for (j = 0; j < sizeof(dsvars)/sizeof(dsvars[0]); j++)
+      if (!bson_contains_key(sndchan, dsvars[j], BSON_TYPE_INT32))
         return false;
 
     if (!bson_contains_key(sndchan, "fifo-bytes", BSON_TYPE_BIN))
@@ -661,29 +683,74 @@ bool sound_check_savestate(const u8 *src)
     if (!sndchan)
       return false;
 
-    for (i = 0; i < sizeof(gsvars)/sizeof(gsvars[0]); i++)
-      if (!bson_contains_key(sndchan, gsvars[i], BSON_TYPE_INT32))
+    for (j = 0; j < sizeof(gsvars)/sizeof(gsvars[0]); j++)
+      if (!bson_contains_key(sndchan, gsvars[j], BSON_TYPE_INT32))
         return false;
   }
 
-  return true;
+  return sound_check_pending(src, snddoc);
 }
 
+
+// At a frame boundary the mixer normally holds back 512 interleaved
+// samples, plus any direct sound that has already been generated ahead.
+// Store only that span, in playback order. Old readers skip this BSON field.
+unsigned sound_write_pending(u8 *dst, unsigned capacity)
+{
+  u8 *p = dst;
+  u32 phase, i;
+  u32 count = (gbc_sound_buffer_index - sound_buffer_base) & BUFFER_SIZE_MASK;
+  const unsigned overhead = 1 + sizeof("mix-v1") + 5 + 8;
+
+  if (capacity < overhead)
+    return 0;
+  const unsigned limit = (capacity - overhead) / 4;
+  for (i = 0; i < 2; ++i) {
+    u32 end = (direct_sound_channel[i].buffer_index - sound_buffer_base) & BUFFER_SIZE_MASK;
+    // A stopped channel can lag the consumer and wrap to a large offset.
+    if (end > count && end <= limit)
+      count = end;
+  }
+  if (count > limit)
+    return 0;
+
+  memcpy(&phase, &audio_samples_accumulator, sizeof(phase));
+  *p++ = BSON_TYPE_BIN;
+  bson_write_cstring(p, "mix-v1");
+  bson_write_u32(p, 8 + 4 * count);
+  *p++ = 0;
+  bson_write_u32(p, sound_frequency);
+  bson_write_u32(p, phase);
+  for (i = 0; i < count; ++i)
+    bson_write_u32(p, (u32)sound_buffer[(sound_buffer_base + i) & BUFFER_SIZE_MASK]);
+  return (unsigned)(p - dst);
+}
+
+static void sound_read_pending(const u8 *src)
+{
+  const u8 *p = bson_find_key(src, "mix-v1");
+  u32 phase, count, i;
+  if (!p)
+    return;
+  count = (bson_read_u32(p) - 8) / 4;
+  if (bson_read_u32(p + 5) != sound_frequency) {
+    sound_flush_ring();
+    return;
+  }
+  phase = bson_read_u32(p + 9);
+  memcpy(&audio_samples_accumulator, &phase, sizeof(phase));
+  p += 13;
+  for (i = 0; i < count; ++i, p += 4)
+    sound_buffer[(sound_buffer_base + i) & BUFFER_SIZE_MASK] = (s32)bson_read_u32(p);
+}
 
 bool sound_read_savestate(const u8 *src)
 {
   int i;
   const u8 *snddoc = bson_find_key(src, "sound");
 
-  /* The 256KiB ring buffer holding rendered samples is intentionally not
-   * serialized (it would inflate the savestate well beyond its hard size
-   * cap). Zero it on load so that the gbc_sound and direct_sound mixers,
-   * which use += into this buffer, do not pick up stale data from before
-   * the load. The saved buffer_base / buffer_index pair remains valid
-   * against this zero-filled ring: any range that was 'in flight' at save
-   * time decodes as silence after load instead of random pre-load mix.
-   * This makes audio output deterministic across save/load at the cost of
-   * up to one frame of silence at the load point. */
+  // Never mix samples from the abandoned timeline into a restored state.
+  audio_samples_accumulator = 0.0f;
   memset(sound_buffer, 0, sizeof(sound_buffer));
 
   if (!(
@@ -751,6 +818,7 @@ bool sound_read_savestate(const u8 *src)
       return false;
   }
 
+  sound_read_pending(src);
   return true;
 }
 
