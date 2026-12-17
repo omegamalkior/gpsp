@@ -2775,6 +2775,10 @@ bool memory_read_savestate(const u8 *src)
 
   rtc_data = rtc_data_array[0] | (((u64)rtc_data_array[1]) << 32);
 
+  // Restoring I/O registers bypasses the normal WAITCNT write handler.
+  // Rebuild timing before the first CPU or DMA access to the cartridge.
+  reload_timing_info();
+
   return true;
 }
 
