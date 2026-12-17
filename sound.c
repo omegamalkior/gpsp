@@ -730,6 +730,11 @@ static void sound_read_pending(const u8 *src)
 {
   const u8 *p = bson_find_key(src, "mix-v1");
   u32 phase, count, i;
+  // Timer and PSG steps depend on the frontend's active sample rate.
+  // Legacy states have no rate tag. Recompute those steps as well, but
+  // preserve their existing silent queue and channel positions.
+  if (!p || bson_read_u32(p + 5) != sound_frequency)
+    sound_frequency_changed();
   if (!p)
     return;
   count = (bson_read_u32(p) - 8) / 4;
