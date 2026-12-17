@@ -1727,7 +1727,8 @@ static void order_layers(u32 layer_flags, u32 vcnt)
   #define OVFG_MSK 0x08000000
   #define OVFR_MSK 0x00010000
   #define OVFB_MSK 0x00000020
-  #define SATG_MSK 0x07E00000
+  // convert_palette puts five green bits in bits 6..10 of RGB565.
+  #define SATG_MSK 0x07C00000
   #define SATR_MSK 0x0000F800
   #define SATB_MSK 0x0000001F
 #endif
@@ -1739,6 +1740,14 @@ typedef enum
   BLEND_BRIGHT, // Perform alpha blending if appropiate, and brighten otherwise
   BLEND_DARK,   // Same but with darken effecg
 } blendtype;
+
+// Keep the two weighted terms at full precision until the final shift.
+// Rounding each separately makes even pure white darker during a fade-in.
+static inline u16 apply_brightness(u16 color, u32 white, u32 brightness) {
+  u32 expanded = (color | ((u32)color << 16)) & BLND_MSK;
+  u32 result = ((white + expanded * (16 - brightness)) >> 4) & BLND_MSK;
+  return (result >> 16) | result;
+}
 
 // Applies blending (and optional brighten/darken) effect to a bunch of
 // color-indexed pixel pairs. Depending on the mode and the pixel target
@@ -1775,15 +1784,10 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
         u32 p2e = (p2 | (p2 << 16)) & BLND_MSK;
         u32 pfe = (((p1e * blend_a) + (p2e * blend_b)) >> 4);
 
-        // If the overflow bit is set, saturate (set) all bits to one.
-        if (pfe & (OVFR_MSK | OVFG_MSK | OVFB_MSK)) {
-          if (pfe & OVFG_MSK)
-            pfe |= SATG_MSK;
-          if (pfe & OVFR_MSK)
-            pfe |= SATR_MSK;
-          if (pfe & OVFB_MSK)
-            pfe |= SATB_MSK;
-        }
+        // Each overflow flag sits just above a five-bit component.
+        // Subtract its low bit to fill that component with ones.
+        u32 overflow = pfe & (OVFR_MSK | OVFG_MSK | OVFB_MSK);
+        pfe |= overflow - (overflow >> 5);
         pfe &= BLND_MSK;
         dst[start++] = (pfe >> 16) | pfe;
       }
@@ -1791,11 +1795,8 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
                (pixpair & 0x200) == 0x200) {
         // Top pixel is 1st-target, can still apply bright/dark effect.
         u16 pidx = palette_ram_converted[pixpair & 0x1FF];
-        u32 epixel = (pidx | (pidx << 16)) & BLND_MSK;
-        u32 pa = bldtype == BLEND_DARK ? 0 : ((BLND_MSK * brightf) >> 4) & BLND_MSK;
-        u32 pb = ((epixel * (16 - brightf)) >> 4) & BLND_MSK;
-        epixel = (pa + pb) & BLND_MSK;
-        dst[start++] = (epixel >> 16) | epixel;
+        u32 white = bldtype == BLEND_DARK ? 0 : BLND_MSK * brightf;
+        dst[start++] = apply_brightness(pidx, white, brightf);
       }
       else {
         dst[start++] = palette_ram_converted[pixpair & 0x1FF];   // No effects
@@ -1821,11 +1822,8 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
                (pixpair & 0x200) == 0x200) {
         // Top pixel is 1st-target, can still apply bright/dark effect.
         u16 pidx = palette_ram_converted[pixpair & 0x1FF];
-        u32 epixel = (pidx | (pidx << 16)) & BLND_MSK;
-        u32 pa = bldtype == BLEND_DARK ? 0 : ((BLND_MSK * brightf) >> 4) & BLND_MSK;
-        u32 pb = ((epixel * (16 - brightf)) >> 4) & BLND_MSK;
-        epixel = (pa + pb) & BLND_MSK;
-        dst[start++] = (epixel >> 16) | epixel;
+        u32 white = bldtype == BLEND_DARK ? 0 : BLND_MSK * brightf;
+        dst[start++] = apply_brightness(pidx, white, brightf);
       }
       else {
         dst[start++] = palette_ram_converted[pixpair & 0x1FF];   // No effects
@@ -1846,10 +1844,7 @@ static inline u16 brightness_pixel(u32 spix, u32 pa, u32 brightness) {
 
   if ((spix & 0x200) == 0x200) {
     // Pixel is 1st target, can apply color effect.
-    u32 epixel = (pixcol | (pixcol << 16)) & BLND_MSK;
-    u32 pb = ((epixel * (16 - brightness)) >> 4) & BLND_MSK;  // Pixel color
-    epixel = (pa + pb) & BLND_MSK;
-    pixcol = (epixel >> 16) | epixel;
+    pixcol = apply_brightness(pixcol, pa, brightness);
   }
   return pixcol;
 }
@@ -1859,7 +1854,7 @@ static inline u16 brightness_pixel(u32 spix, u32 pa, u32 brightness) {
 template <blendtype bldtype>
 static void merge_brightness(u32 start, u32 end, u16 *srcdst) {
   u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
-  u32 pa = bldtype == BLEND_DARK ? 0 : ((BLND_MSK * brightness) >> 4) & BLND_MSK; // B/W
+  u32 pa = bldtype == BLEND_DARK ? 0 : BLND_MSK * brightness;
   u16 *p = &srcdst[start];
   u16 *pe = &srcdst[end];
 
@@ -1907,21 +1902,10 @@ static void render_backdrop(u32 start, u32 end, u16 *scanline) {
   u32 effect = (bldcnt >> 6) & 0x03;
   u32 bd_1st_target = ((bldcnt >> 0x5) & 0x01);
 
-  if (bd_1st_target && effect == COL_EFFECT_BRIGHT) {
+  if (bd_1st_target && (effect == COL_EFFECT_BRIGHT || effect == COL_EFFECT_DARK)) {
     u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
-
-    // Unpack 16 bit pixel for fast blending operation
-    u32 epixel = (pixcol | (pixcol << 16)) & BLND_MSK;
-    u32 pa = ((BLND_MSK * brightness)      >> 4) & BLND_MSK;  // White color
-    u32 pb = ((epixel * (16 - brightness)) >> 4) & BLND_MSK;  // Pixel color
-    epixel = (pa + pb) & BLND_MSK;
-    pixcol = (epixel >> 16) | epixel;
-  }
-  else if (bd_1st_target && effect == COL_EFFECT_DARK) {
-    u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
-    u32 epixel = (pixcol | (pixcol << 16)) & BLND_MSK;
-    epixel = ((epixel * (16 - brightness)) >> 4) & BLND_MSK;  // Pixel color
-    pixcol = (epixel >> 16) | epixel;
+    u32 white = effect == COL_EFFECT_BRIGHT ? BLND_MSK * brightness : 0;
+    pixcol = apply_brightness(pixcol, white, brightness);
   }
 
   // Fill the line with that color
