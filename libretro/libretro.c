@@ -138,6 +138,10 @@ static u16 *gba_processed_pixels   = NULL;
 static void (*video_post_process)(void) = NULL;
 static bool post_process_cc  = false;
 static bool post_process_mix = false;
+/* False when gba_screen_pixels_prev holds no frame of the current timeline
+ * (boot, reset, option change, normal state load): the next mixed frame then
+ * uses the current frame as its own history, i.e. shows it unmixed. */
+static bool mix_history_valid = false;
 
 static void error_msg(const char* text)
 {
@@ -270,10 +274,17 @@ static void video_post_process_mix(void)
     * just-rendered frame.  Saves ~4.5 MB/s of memory bandwidth at 60 fps
     * with mix enabled. */
    const uint16_t *src_curr = gba_screen_pixels;
-   const uint16_t *src_prev = gba_screen_pixels_prev;
+   const uint16_t *src_prev;
    uint16_t       *dst      = gba_processed_pixels;
    const size_t    npx      = GBA_SCREEN_HEIGHT * GBA_SCREEN_PITCH;
    size_t i;
+
+   if (!mix_history_valid)
+   {
+      memcpy(gba_screen_pixels_prev, gba_screen_pixels, GBA_SCREEN_BUFFER_SIZE);
+      mix_history_valid = true;
+   }
+   src_prev = gba_screen_pixels_prev;
 
    for (i = 0; i < npx; i++)
    {
@@ -306,10 +317,17 @@ static void video_post_process_cc_mix(void)
     * rationale.  Same shape, plus the gba_cc_lut colour-correction
     * lookup on the mixed value. */
    const uint16_t *src_curr = gba_screen_pixels;
-   const uint16_t *src_prev = gba_screen_pixels_prev;
+   const uint16_t *src_prev;
    uint16_t       *dst      = gba_processed_pixels;
    const size_t    npx      = GBA_SCREEN_HEIGHT * GBA_SCREEN_PITCH;
    size_t i;
+
+   if (!mix_history_valid)
+   {
+      memcpy(gba_screen_pixels_prev, gba_screen_pixels, GBA_SCREEN_BUFFER_SIZE);
+      mix_history_valid = true;
+   }
+   src_prev = gba_screen_pixels_prev;
 
    for (i = 0; i < npx; i++)
    {
@@ -871,6 +889,7 @@ void retro_set_controller_port_device(unsigned port, unsigned device) {}
 void retro_reset(void)
 {
    reset_gba();
+   mix_history_valid = false;
 }
 
 size_t retro_serialize_size(void)
@@ -891,10 +910,24 @@ bool retro_serialize(void* data, size_t size)
 
 bool retro_unserialize(const void* data, size_t size)
 {
+   int context = RETRO_SAVESTATE_CONTEXT_NORMAL;
+
    if (size != GBA_STATE_MEM_SIZE)
       return false;
 
-   return gba_load_state(data);
+   if (!gba_load_state(data))
+      return false;
+
+   /* The frame-mixing history is not part of the state (one frame would not
+    * fit in GBA_STATE_MEM_SIZE). After a normal load it belongs to the
+    * abandoned timeline, so the first frame after the load is shown unmixed.
+    * Runahead and netplay rollback reload every frame and keep the history,
+    * as before. */
+   if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &context) &&
+       context != RETRO_SAVESTATE_CONTEXT_NORMAL)
+      return true;
+   mix_history_valid = false;
+   return true;
 }
 
 void retro_cheat_reset(void)
@@ -1145,7 +1178,11 @@ static void check_variables(bool started_from_load)
     * have changed */
    if ((post_process_cc != post_process_cc_prev) ||
        (post_process_mix != post_process_mix_prev))
+   {
+      if (post_process_mix != post_process_mix_prev)
+         mix_history_valid = false;
       init_post_processing();
+   }
 
    var.key           = "gpsp_turbo_period";
    var.value         = NULL;
