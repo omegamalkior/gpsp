@@ -793,6 +793,7 @@ void retro_init(void)
 void retro_deinit(void)
 {
    perf_cb.perf_log();
+   gyro_deinit_hardware();
    memory_term();
    rtc_set_calendar(NULL);
 
@@ -1125,6 +1126,25 @@ static void check_variables(bool started_from_load)
      }
    }
 
+   {
+      bool gyro_en   = false;
+      bool gyro_1to1 = false;
+
+      var.key   = "gpsp_3ds_gyro";
+      var.value = NULL;
+      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value &&
+          strcmp(var.value, "enabled") == 0)
+         gyro_en = true;
+
+      var.key   = "gpsp_gba_gyro_1to1";
+      var.value = NULL;
+      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value &&
+          strcmp(var.value, "enabled") == 0)
+         gyro_1to1 = true;
+
+      gyro_set_options(gyro_en, gyro_1to1);
+   }
+
    var.key                = "gpsp_sprlim";
    var.value              = 0;
 
@@ -1399,6 +1419,17 @@ bool retro_load_game(const struct retro_game_info* info)
    else
       rumble_cb = NULL;
 
+#ifndef _3DS
+   {
+      struct retro_sensor_interface sensorif;
+      if (environ_cb(RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE, &sensorif))
+         gyro_set_sensor_callbacks(sensorif.get_sensor_input, sensorif.set_sensor_state);
+      else
+         gyro_set_sensor_callbacks(NULL, NULL);
+   }
+#endif
+   gyro_sync_hardware();
+
    /* The frontend has a link bus when it runs several consoles together, and
     * then the cable is what they are joined with. Without one the cable is
     * just not plugged in. */
@@ -1424,6 +1455,7 @@ bool retro_load_game_special(unsigned game_type,
 
 void retro_unload_game(void)
 {
+   gyro_deinit_hardware();
    link_sio_close();
 
    if (libretro_ff_enabled)

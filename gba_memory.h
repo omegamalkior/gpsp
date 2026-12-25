@@ -310,6 +310,11 @@ void write_rumble(bool oldv, bool newv);
 void rumble_frame_reset();
 float rumble_active_pct();
 
+void gyro_set_options(bool enabled, bool accurate_1to1);
+void gyro_sync_hardware(void);
+void gyro_deinit_hardware(void);
+void gyro_set_sensor_callbacks(retro_sensor_get_input_t get_cb, retro_set_sensor_state_t state_cb);
+
 /* EDIT: Shouldn't this be extern ?! */
 extern const u32 def_seq_cycles[16][2];
 /* Cycles can change depending on WAITCNT */

@@ -1,9 +1,18 @@
 #ifndef _3DS_UTILS_H
 #define _3DS_UTILS_H
 
+#include <stdbool.h>
+#include <stdint.h>
+
 void ctr_invalidate_ICache(void);
 void ctr_flush_DCache(void);
 void ctr_flush_invalidate_cache(void);
+
+float ctr_gyro_enable(void);
+void ctr_gyro_disable(void);
+int16_t ctr_gyro_read_raw_slot_z(void);
+int16_t ctr_gyro_read_ring_z(void);
+uint64_t ctr_gyro_get_tick(void);
 
 extern __attribute((weak)) unsigned int __ctr_svchax;
 

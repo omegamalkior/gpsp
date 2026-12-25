@@ -19,6 +19,7 @@
 
 #include "common.h"
 #include "streams/file_stream.h"
+#include "gba_gyro.h"
 
 /* Sound */
 #define gbc_sound_tone_control_low(channel, regn)                             \
@@ -1670,6 +1671,145 @@ void rtc_carry_elapsed_time(void)
 // Rumble trackin vars, not really preserved (it's just aproximate)
 static u32 rumble_enable_tick, rumble_ticks;
 
+// Cartridge Gyroscope (AGB-Y11 / WarioWare: Twisted! / Mawaru Made in Wario)
+static bool cart_has_gyro = false;
+static bool gyro_option_enabled = false;
+static bool gyro_accurate_1to1 = false;
+static u16 gyro_sample = 0;
+static u8 gyro_edge = 0;
+static u32 gyro_last_sample_tick = 0;
+static struct GpspGbaGyroFilter gyro_filter = {
+  1.0f / 14.375f, 0.0f, 0.0f, 0, GBA_GYRO_CENTER_ADC, false, false
+};
+static retro_sensor_get_input_t gyro_sensor_get_cb = NULL;
+static retro_set_sensor_state_t gyro_sensor_state_cb = NULL;
+static bool gyro_sensor_cb_active = false;
+
+static inline bool gyro_gpio_active(void)
+{
+  return gyro_option_enabled &&
+         (cart_has_gyro || (!rtc_enabled && (gpio_regs[1] & 0x7) == 0x3));
+}
+
+void update_gpio_romregs(void);
+
+void gyro_sync_hardware(void)
+{
+  bool want_hw = gyro_gpio_active();
+#ifdef _3DS
+  gpsp_ctr_gyro_set_enabled(&gyro_filter, want_hw);
+#else
+  if (gyro_sensor_state_cb)
+  {
+    if (want_hw && !gyro_sensor_cb_active)
+    {
+      if (gyro_sensor_state_cb(0, RETRO_SENSOR_GYROSCOPE_ENABLE, 60))
+        gyro_sensor_cb_active = true;
+      gpsp_gyro_reset_filter(&gyro_filter);
+    }
+    else if (!want_hw && gyro_sensor_cb_active)
+    {
+      gyro_sensor_state_cb(0, RETRO_SENSOR_GYROSCOPE_DISABLE, 60);
+      gyro_sensor_cb_active = false;
+      gpsp_gyro_reset_filter(&gyro_filter);
+    }
+  }
+#endif
+}
+
+void gyro_deinit_hardware(void)
+{
+#ifdef _3DS
+  gpsp_ctr_gyro_set_enabled(&gyro_filter, false);
+#else
+  if (gyro_sensor_state_cb && gyro_sensor_cb_active)
+    gyro_sensor_state_cb(0, RETRO_SENSOR_GYROSCOPE_DISABLE, 60);
+  gyro_sensor_cb_active = false;
+  gyro_sensor_get_cb = NULL;
+  gyro_sensor_state_cb = NULL;
+#endif
+  gyro_sample = 0;
+  gyro_edge = 0;
+}
+
+void gyro_set_sensor_callbacks(retro_sensor_get_input_t get_cb, retro_set_sensor_state_t state_cb)
+{
+  gyro_sensor_get_cb = get_cb;
+  gyro_sensor_state_cb = state_cb;
+  gyro_sensor_cb_active = false;
+}
+
+void gyro_set_options(bool enabled, bool accurate_1to1)
+{
+  bool changed = (gyro_option_enabled != enabled) || (gyro_accurate_1to1 != accurate_1to1);
+  gyro_option_enabled = enabled;
+  gyro_accurate_1to1 = accurate_1to1;
+  if (changed)
+  {
+    gpsp_gyro_reset_filter(&gyro_filter);
+    if (!enabled)
+    {
+      gyro_sample = 0;
+      gyro_edge = 0;
+      if (!(gpio_regs[1] & 0x4))
+        gpio_regs[0] &= ~0x4;
+    }
+    gyro_sync_hardware();
+    update_gpio_romregs();
+  }
+}
+
+static u16 sample_gba_gyro_adc12(void)
+{
+#ifdef _3DS
+  gyro_sync_hardware();
+  if (!gyro_accurate_1to1)
+    return gpsp_ctr_gyro_sample_raw_adc12();
+  return gpsp_ctr_gyro_sample_1to1_adc12(&gyro_filter);
+#else
+  if (gyro_sensor_get_cb && gyro_sensor_cb_active)
+  {
+    /* RETRO_SENSOR_GYROSCOPE_Z is radians/sec CCW; GBA gyro CW is positive */
+    float rad_s = gyro_sensor_get_cb(0, RETRO_SENSOR_GYROSCOPE_Z);
+    float dps = -rad_s * (180.0f / 3.14159265f);
+    if (!gyro_accurate_1to1)
+    {
+      int32_t adc = (int32_t)(dps * 1.07f) + 0x700;
+      if (adc < 0x001) adc = 0x001;
+      else if (adc > 0xFFE) adc = 0xFFE;
+      return (uint16_t)adc;
+    }
+    u32 delta_ticks = cpu_ticks - gyro_last_sample_tick;
+    gyro_last_sample_tick = cpu_ticks;
+    if (gyro_filter.filter_init && delta_ticks < (16777216 / 4000))
+      return gyro_filter.cached_adc12;
+    float dt_sec = (float)delta_ticks * (1.0f / 16777216.0f);
+    return gpsp_gyro_dps_to_adc12(&gyro_filter, dps, dt_sec, !gyro_filter.filter_init);
+  }
+  return gyro_accurate_1to1 ? GBA_GYRO_CENTER_ADC : 0x700;
+#endif
+}
+
+static void write_gyro(void)
+{
+  u8 pins = gpio_regs[0];
+  bool do_output = gyro_edge && !(pins & 0x2);
+  if (pins & 0x1)
+  {
+    u16 adc12 = sample_gba_gyro_adc12();
+    gyro_sample = adc12 & 0x0FFF;
+    do_output = true;
+  }
+  if (do_output)
+  {
+    u8 bit = (u8)((gyro_sample >> 15) & 1);
+    gyro_sample <<= 1;
+    if (!(gpio_regs[1] & 0x4))
+      gpio_regs[0] = (gpio_regs[0] & ~0x4) | (bit << 2);
+  }
+  gyro_edge = (pins & 0x2) ? 1 : 0;
+}
+
 static u8 encode_bcd(u8 value)
 {
   int l = 0;
@@ -1682,8 +1822,8 @@ static u8 encode_bcd(u8 value)
   return h * 16 + l;
 }
 
-void update_gpio_romregs() {
-  if (rtc_enabled || rumble_enabled) {
+void update_gpio_romregs(void) {
+  if (rtc_enabled || rumble_enabled || gyro_gpio_active()) {
     // Update the registers in the ROM mapped buffer.
     u8 *map = memory_map_read[0x8000000 >> 15];
     if (map) {
@@ -1852,6 +1992,9 @@ void function_cc write_gpio(u32 address, u32 value) {
   if (rumble_enabled && (prev_value & 0x8) != (gpio_regs[0] & 0x8))
     write_rumble(prev_value & 0x8, gpio_regs[0] & 0x8);
 
+  if (gyro_gpio_active() && (address == 0xC4 || address == 0xC6))
+    write_gyro();
+
   // Reflect the values
   update_gpio_romregs();
 }
@@ -2013,6 +2156,7 @@ typedef struct
 #define FLAGS_RUMBLE         0x0200   // Enables GPIO3 rumble support.
 #define FLAGS_RTC            0x0400   // Enables RTC support by default.
 #define FLAGS_EEPROM         0x0800   // Forces EEPROM storage.
+#define FLAGS_GYRO           0x1000   // Enables AGB-Y11 GPIO gyroscope support.
 
 #define FLAGS_SERIAL         0x8000   // Configure a serial mode by default.
 #define FLAGS_SERIAL_MASK    0x00FF
@@ -2051,6 +2195,9 @@ static void load_game_config_over(const char *gamecode)
 
      if (gbaover[i].flags & FLAGS_RUMBLE)
        rumble_enabled = true;
+
+     if (gbaover[i].flags & FLAGS_GYRO)
+       cart_has_gyro = true;
 
      if (gbaover[i].flags & FLAGS_EEPROM)
        backup_type_reset = BACKUP_EEPROM;
@@ -2793,6 +2940,10 @@ void init_memory(void)
   flash_mode = FLASH_BASE_MODE;
 
   rtc_state = RTC_DISABLED;
+  gyro_sample = 0;
+  gyro_edge = 0;
+  gyro_last_sample_tick = 0;
+  gpsp_gyro_reset_filter(&gyro_filter);
   memset(gpio_regs, 0, sizeof(gpio_regs));
   reg[REG_BUS_VALUE] = 0xe129f000;
 }
@@ -2948,6 +3099,20 @@ bool memory_read_savestate(const u8 *src)
       rtc_frame_bias = 0;
   }
 
+  {
+    u32 gstate = 0;
+    if (bson_read_int32(bakdoc, "gyro-state", &gstate))
+    {
+      gyro_sample = (u16)(gstate & 0xFFFF);
+      gyro_edge   = (u8)((gstate >> 16) & 1);
+    }
+    else
+    {
+      gyro_sample = 0;
+      gyro_edge   = 0;
+    }
+  }
+
   for (i = 0; i < DMA_CHAN_CNT; i++)
   {
     char tname[2] = {'0' + i, 0};
@@ -2969,6 +3134,7 @@ bool memory_read_savestate(const u8 *src)
   rtc_data = rtc_data_array[0] | (((u64)rtc_data_array[1]) << 32);
 
   reload_timing_info();   /* The wait states follow REG_WAITCNT */
+  update_gpio_romregs();
 
   return true;
 }
@@ -3026,6 +3192,10 @@ unsigned memory_write_savestate(u8 *dst)
     bias_words[0] = (u32)(u64)rtc_frame_bias;
     bias_words[1] = (u32)(((u64)rtc_frame_bias) >> 32);
     bson_write_int32array(dst, "rtc-frame-bias", bias_words, 2);
+  }
+  if (gyro_sample || gyro_edge)
+  {
+    bson_write_int32(dst, "gyro-state", (u32)gyro_sample | ((u32)gyro_edge << 16));
   }
   bson_finish_document(dst, wbptr);
 
@@ -3367,6 +3537,7 @@ u32 load_gamepak(const struct retro_game_info* info, const char *name,
    flash_bank_cnt = FLASH_SIZE_64KB;
    rtc_enabled = false;
    rumble_enabled = false;
+   cart_has_gyro = false;
    backup_type_reset = BACKUP_UNKN;
    backup_type_eeprom_guessed = 0;
    eeprom_really_used = 0;

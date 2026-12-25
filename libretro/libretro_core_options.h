@@ -151,6 +151,30 @@ struct retro_core_option_definition option_defs_us[] = {
       },
       "auto"
    },
+#if defined(_3DS)
+   {
+      "gpsp_3ds_gyro",
+      "3DS Gyroscope",
+      "Enable the 3DS built-in gyroscope for GBA gyro-sensor cartridges (WarioWare: Twisted! / Mawaru Made in Wario).",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
+   {
+      "gpsp_gba_gyro_1to1",
+      "Accurate GBA Gyro (1:1)",
+      "When '3DS Gyroscope' is enabled, emulate the original GBA cartridge piezo gyroscope (NEC Tokin CG-L43) with 1:1 physical turn scale, 2-pole analog ceramic damping, resting tremor gate, and op-amp rail saturation instead of raw 3DS gyro.",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
+#endif
    {
       "gpsp_sound_rate",
       "Sound Output Rate (Hz)",

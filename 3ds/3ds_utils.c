@@ -60,3 +60,40 @@ void ctr_flush_invalidate_cache(void)
       ctr_invalidate_ICache();
    }
 }
+
+float ctr_gyro_enable(void)
+{
+   float coeff = 0.0f;
+   HIDUSER_EnableGyroscope();
+   if (R_SUCCEEDED(HIDUSER_GetGyroscopeRawToDpsCoefficient(&coeff)) && coeff > 1.0f)
+      return 1.0f / coeff;
+   return 1.0f / 14.375f;
+}
+
+void ctr_gyro_disable(void)
+{
+   HIDUSER_DisableGyroscope();
+}
+
+int16_t ctr_gyro_read_raw_slot_z(void)
+{
+   angularRate raw = *(const volatile angularRate *)&hidSharedMem[0x5C];
+   return raw.y;
+}
+
+int16_t ctr_gyro_read_ring_z(void)
+{
+   const volatile uint8_t *shm = (const volatile uint8_t *)hidSharedMem;
+   uint32_t idx = *(const volatile uint32_t *)(shm + 0x168);
+   if (idx < 32)
+   {
+      const volatile int16_t *entry = (const volatile int16_t *)(shm + 0x178 + idx * 6);
+      return entry[2];
+   }
+   return ctr_gyro_read_raw_slot_z();
+}
+
+uint64_t ctr_gyro_get_tick(void)
+{
+   return (uint64_t)svcGetSystemTick();
+}
