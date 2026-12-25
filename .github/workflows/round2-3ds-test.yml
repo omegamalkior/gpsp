@@ -2,8 +2,8 @@ name: Round 2 3DS test builds
 
 # Test-only (own fork omegamalkior/gpsp, never upstream). Builds RetroArch 3DS:
 #  - gpsp-original-az: official libretro/gpsp master (b14830e), Azahar test build
-#  - gpsp-round2-az:   pr/all-combined (1028be8), Azahar test build
-#  - round2-release:   pr/all-combined (1028be8), clean CSND-fixed release CIA/3DSX
+#  - gpsp-round2-az:   pr/all-combined (96ac368), Azahar test build
+#  - round2-release:   pr/all-combined (96ac368), clean CSND-fixed release CIA/3DSX
 
 on:
   push:
@@ -22,8 +22,8 @@ jobs:
       matrix:
         include:
           - { name: gpsp-original-az, ref: b14830e37b4445ad28a07b40d317a6af9785a75f, azahar: 1 }
-          - { name: gpsp-round2-az,   ref: 1028be8b4f05c03d655695c4acfdf7868f8157c7, azahar: 1 }
-          - { name: round2-release,   ref: 1028be8b4f05c03d655695c4acfdf7868f8157c7, azahar: 0 }
+          - { name: gpsp-round2-az,   ref: 96ac368d9f6851cc64406462dcf2ab8633f55f41, azahar: 1 }
+          - { name: round2-release,   ref: 96ac368d9f6851cc64406462dcf2ab8633f55f41, azahar: 0 }
     steps:
     - name: Build (${{ matrix.name }})
       run: |
