@@ -1,12 +1,9 @@
 name: Round 2 3DS test builds
 
-# Test-only (not for upstream). Builds RetroArch 3DS from pinned
-# libretro/RetroArch v2.0 baseline plus the Azahar test harness
-# (omegamalkior/RetroArch branch gpsp-round2-3ds-test) with:
-#  - original-azahar: stock gpSP 5819380, Azahar test build
-#  - round2-azahar:   pr/all-combined, Azahar test build
-#  - round2-release:  pr/all-combined, plain release CIA (no harness,
-#                     same frontend revision as v2.0)
+# Test-only (own fork omegamalkior/gpsp, never upstream). Builds RetroArch 3DS:
+#  - gpsp-original-az: official libretro/gpsp master (b14830e), Azahar test build
+#  - gpsp-round2-az:   pr/all-combined (1028be8), Azahar test build
+#  - round2-release:   pr/all-combined (1028be8), clean CSND-fixed release CIA/3DSX
 
 on:
   push:
@@ -24,9 +21,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: gpsp-original-az, ref: 5819380c2ffb0900219d700a382ee68c464ebb99, azahar: 1 }
-          - { name: gpsp-round2-az,   ref: 30c2ded2045f64607a67f0535d93d282c8594df1, azahar: 1 }
-          - { name: round2-release,  ref: 30c2ded2045f64607a67f0535d93d282c8594df1, azahar: 0 }
+          - { name: gpsp-original-az, ref: b14830e37b4445ad28a07b40d317a6af9785a75f, azahar: 1 }
+          - { name: gpsp-round2-az,   ref: 1028be8b4f05c03d655695c4acfdf7868f8157c7, azahar: 1 }
+          - { name: round2-release,   ref: 1028be8b4f05c03d655695c4acfdf7868f8157c7, azahar: 0 }
     steps:
     - name: Build (${{ matrix.name }})
       run: |
@@ -38,14 +35,18 @@ jobs:
           git clone -q --depth 1 -b gpsp-round2-3ds-test https://github.com/omegamalkior/RetroArch.git /tmp/ra
           test "$(git -C /tmp/ra rev-parse HEAD)" = 1ce55d7536b94fd0af3d07455e2ad11a1af582ec
         else
-          git init -q /tmp/ra
-          git -C /tmp/ra fetch -q --depth 1 https://github.com/libretro/RetroArch.git c6ec78e58c421f73d9eaa352d2328948a04dfe50
-          git -C /tmp/ra checkout -q --detach FETCH_HEAD
+          git clone -q --depth 1 -b mgba-dynarec-3ds-2 https://github.com/omegamalkior/RetroArch.git /tmp/ra
+          test "$(git -C /tmp/ra rev-parse HEAD)" = 654b225600516cb60144f0e9dcd1a72dd350d553
         fi
         git clone -q https://github.com/omegamalkior/gpsp.git /tmp/gpsp
         cd /tmp/gpsp
+        git remote add upstream https://github.com/libretro/gpsp.git
+        git fetch -q upstream master
         git checkout -q "$REF"
+        read BEHIND AHEAD < <(git rev-list --left-right --count upstream/master...HEAD)
+        echo "Official libretro/gpsp master check: ${BEHIND} behind, ${AHEAD} ahead"
         git log -1 --format='gpSP %H %s' > /w/out/gpsp_$NAME.info.txt
+        echo "Upstream distance: ${BEHIND} behind, ${AHEAD} ahead" >> /w/out/gpsp_$NAME.info.txt
         if [ "$AZAHAR" = "1" ]; then
           python3 /tmp/ra/.github/gpsp-test/azahar_variant.py .
         fi
@@ -58,7 +59,7 @@ jobs:
           make -f Makefile.ctr -j$(getconf _NPROCESSORS_ONLN) USE_CTRULIB_2=1 LIBRETRO=gpsp \
             GPSP_AZAHAR_TEST=1 GPSP_TEST_VARIANT=$NAME APP_USE_SVCHAX=0
         else
-          make -f Makefile.ctr -j$(getconf _NPROCESSORS_ONLN) LIBRETRO=gpsp
+          make -f Makefile.ctr -j$(getconf _NPROCESSORS_ONLN) USE_CTRULIB_2=1 LIBRETRO=gpsp all
         fi
         cp retroarch_3ds.3dsx /w/out/gpsp_$NAME.3dsx
         cp retroarch_3ds.cia /w/out/gpsp_$NAME.cia
