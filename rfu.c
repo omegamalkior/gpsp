@@ -19,6 +19,32 @@
 
 #include "common.h"
 
+// Per-peer packet queue depth, sized for TCP bursts without dropping frames.
+// The queues are rings (a power of two): packets are written once, where
+// they arrive, and read in place.
+#define RFU_PKT_QUEUE_SIZE 32
+#define RFU_PKT_QUEUE_MASK (RFU_PKT_QUEUE_SIZE - 1)
+
+// If a client's queue stays at or above RFU_PKT_STALE_MIN across
+// RFU_PKT_STALE_READS reads, drop empty (all-zero payload) frames to drain
+// standing latency without skipping numbered command packets.
+#define RFU_PKT_STALE_READS 15
+#define RFU_PKT_STALE_MIN    2
+
+// Pace host packets to one per frame on clients (matching real hardware so
+// clients do not drop button input under bursts), allowing a second read per
+// frame when the backlog exceeds RFU_CLIENT_BACKLOG.
+#define RFU_CLIENT_BACKLOG   4
+
+// Let up to RFU_HOST_SLACK late answers queue before waiting (up to
+// RFU_HOST_WAIT_FRAMES) for a steadily responding client.
+#define RFU_HOST_SLACK       4
+#define RFU_HOST_STEADY_MIN  14
+#define RFU_HOST_WAIT_FRAMES 10
+
+// Poll the network every ~0.24ms during wait events rather than every event.
+#define RFU_POLL_CYCLES    4096
+
 // Debug print logic:
 #ifdef RFU_DEBUG
   #define RFU_DEBUG_LOG(...) printf(__VA_ARGS__)
@@ -36,12 +62,12 @@
 
 // Unpacks big endian integers used for signaling
 static inline u32 upack32(const u8 *ptr) {
-  return ptr[3] | (ptr[2] << 8) | (ptr[1] << 16) | (ptr[0] << 24);
+  return ptr[3] | (ptr[2] << 8) | (ptr[1] << 16) | ((u32)ptr[0] << 24);
 }
 
 // Unpacks payload data, which is little-endian
 static inline u32 leupack32(const u8 *ptr) {
-  return ptr[0] | (ptr[1] << 8) | (ptr[2] << 16) | (ptr[3] << 24);
+  return ptr[0] | (ptr[1] << 8) | (ptr[2] << 16) | ((u32)ptr[3] << 24);
 }
 
 // The following commands, names and bit fields are not a 100% known.
@@ -120,6 +146,8 @@ static u32 rfu_comstate, rfu_cnt, rfu_state;
 static u32 rfu_buf[255];
 static u8 rfu_cmd, rfu_plen;
 static u32 rfu_timeout_cycles, rfu_resp_timeout;
+static u32 rfu_late_cycles;   // How long the host may still wait for a client
+static u32 rfu_poll_cycles;
 static u8 rfu_timeout, rfu_rtx_max;
 
 static struct {
@@ -135,10 +163,17 @@ static struct {
     u16 client_id;   // libretro client ID
     u16 devid;       // Host-assigned device ID
     u16 clttl;       // Client TTL (to check for disconnects)
+    u8 qmin;         // Shortest queue during the last reads...
+    u8 qreads;       // ...(how many)
+    u8 qowed;        // Empty packets that may still be skipped
+    u16 recent;      // A bit per read (newest lowest): an answer was there
+    u8 slack;        // Late answers let queue up (RFU_HOST_SLACK)
+    u8 qhead;        // Ring position of the oldest packet
+    u8 qcount;       // Packets queued
     struct {
       u32 datalen;   // Byte count of data waiting to be polled.
       u8  data[16];  // Data received from client.
-    } pkts[4];
+    } pkts[RFU_PKT_QUEUE_SIZE];
   } clients[4];      // Connected clients IDs (zero means empty slot).
 } rfu_host;
 
@@ -146,12 +181,30 @@ static struct {
   u16 devid;         // Device ID assigned to the client (by the host?)
   u16 clnum;         // Client number (0 to 3)
   u16 host_id;       // Client ID for the host device.
-  // Store host recevied packets (up to 8!)
+  u8 frame_reads;    // Host packets the game read this frame.
+  u8 qhead;          // Ring position of the oldest packet
+  u8 qcount;         // Packets queued
+  // Store host received packets
   struct {
     u16 hblen;       // Bytes received from the host.
     u8 hdata[128];   // Data received from the host (accumulated).
-  } pkts[4];
+  } pkts[RFU_PKT_QUEUE_SIZE];
 } rfu_client;
+
+// The n-th queued packet (0 is the oldest)
+#define rfu_host_pkt(c, n) \
+  (rfu_host.clients[c].pkts[(rfu_host.clients[c].qhead + (n)) & RFU_PKT_QUEUE_MASK])
+#define rfu_client_pkt(n) \
+  (rfu_client.pkts[(rfu_client.qhead + (n)) & RFU_PKT_QUEUE_MASK])
+
+// Byte count of the oldest queued packet (0 with none)
+static inline u32 rfu_host_front_len(u32 c) {
+  return rfu_host.clients[c].qcount ? rfu_host_pkt(c, 0).datalen : 0;
+}
+
+static inline u32 rfu_client_front_len(void) {
+  return rfu_client.qcount ? rfu_client_pkt(0).hblen : 0;
+}
 
 typedef struct {
   u8 valid;
@@ -235,6 +288,7 @@ void rfu_reset() {
   rfu_comstate = RFU_COMSTATE_RESET;
   rfu_timeout_cycles = 0;
   rfu_resp_timeout = 0;
+  rfu_late_cycles = 0;
   rfu_timeout = RFU_DEF_TIMEOUT;
   rfu_rtx_max = RFU_DEF_RTXMAX;
   memset(&rfu_host, 0, sizeof(rfu_host));
@@ -257,6 +311,46 @@ static u16 new_devid() {
     u16 n = rand_gen() ^ (u16)cpu_ticks;
     if (n)
       return n;
+  }
+}
+
+// Client slot `c` is about to be read: skips stale empty packets in its
+// queue (see RFU_PKT_STALE_READS).
+static void rfu_host_skip_stale(u32 c) {
+  u32 n = rfu_host.clients[c].qcount, j;
+
+  if (!rfu_host.clients[c].qreads || n < rfu_host.clients[c].qmin)
+    rfu_host.clients[c].qmin = n;
+  if (++rfu_host.clients[c].qreads >= RFU_PKT_STALE_READS) {
+    rfu_host.clients[c].qreads = 0;
+    rfu_host.clients[c].qowed = 0;
+    if (rfu_host.clients[c].qmin >= RFU_PKT_STALE_MIN)
+      rfu_host.clients[c].qowed = rfu_host.clients[c].qmin - 1;
+  }
+
+  j = 0;
+  while (rfu_host.clients[c].qowed && j + 1 < n) {
+    const u32 len = MIN(16, rfu_host_pkt(c, j).datalen);
+    bool empty = len > 2;
+    u32 k;
+    for (k = 2; k < len && empty; k++)
+      if (rfu_host_pkt(c, j).data[k])
+        empty = false;
+    if (!empty) {
+      j++;
+      continue;
+    }
+    RFU_DEBUG_LOG("Host skips a stale empty packet (client slot %d)\n", c);
+    if (rfu_host.clients[c].slack)
+      rfu_host.clients[c].slack--;
+    // The packets before it move up one place (usually none: the oldest
+    // packet is the stale one) and the ring starts one later.
+    for (k = j; k; k--)
+      rfu_host_pkt(c, k) = rfu_host_pkt(c, k - 1);
+    rfu_host.clients[c].qhead = (rfu_host.clients[c].qhead + 1) & RFU_PKT_QUEUE_MASK;
+    rfu_host.clients[c].qcount--;
+    rfu_host.clients[c].qowed--;
+    n--;
   }
 }
 
@@ -405,6 +499,7 @@ static s32 rfu_process_command() {
 
           // Send a request to the host to connect
           rfu_net_send_cmd(i, NET_RFU_CONNECT_REQ, reqid);
+          rfu_client.host_id = i;
           rfu_state = RFU_STATE_CONNECTING;
           RFU_DEBUG_LOG("Requesting connection to client %d (%x)\n", i, reqid);
           return 0;
@@ -450,12 +545,15 @@ static s32 rfu_process_command() {
     if (rfu_state == RFU_STATE_HOST) {
       // Read data to be sent into the TX buffer
       rfu_tx_buf.blen = rfu_buf[0] & 0x7F;
-      memcpy(rfu_tx_buf.buf, &rfu_buf[1], (rfu_plen - 1)*sizeof(u32));
+      // (The command length comes from the game: never past the buffer)
+      memcpy(rfu_tx_buf.buf, &rfu_buf[1],
+             MIN(rfu_plen - 1, sizeof(rfu_tx_buf.buf) / sizeof(u32)) * sizeof(u32));
     }
     else if (rfu_state == RFU_STATE_CLIENT) {
       // Same as above, but the header encoding is funny
       rfu_tx_buf.blen = (rfu_buf[0] >> (8 + rfu_client.clnum * 5)) & 0x1F;
-      memcpy(rfu_tx_buf.buf, &rfu_buf[1], (rfu_plen - 1)*sizeof(u32));
+      memcpy(rfu_tx_buf.buf, &rfu_buf[1],
+             MIN(rfu_plen - 1, sizeof(rfu_tx_buf.buf) / sizeof(u32)) * sizeof(u32));
     }
 
     /* fallthrough */
@@ -488,41 +586,54 @@ static s32 rfu_process_command() {
 
   case RFU_CMD_RECV_DATA:
     if (rfu_state == RFU_STATE_HOST) {
-      // Receive data from clients
-      u32 cnt = 0, bufbytes = 0;
-      u8 tmpbuf[16*4] = {0};
-      rfu_buf[cnt++] = 0;   // Header contains byte counts as a bitfield.
+      // Receive data from clients: their packets go back to back, as
+      // little-endian words, straight from the queues into rfu_buf.
+      u32 cnt = 1, bufbytes = 0;
+      rfu_buf[0] = 0;   // Header contains byte counts as a bitfield.
       for (i = 0; i < 4; i++) {
-        u32 dlen = MIN(16, rfu_host.clients[i].pkts[0].datalen);
+        u32 dlen;
+        if (rfu_host.clients[i].devid)
+          rfu_host_skip_stale(i);
+        dlen = MIN(16, rfu_host_front_len(i));
+        if (rfu_host.clients[i].devid)
+          rfu_host.clients[i].recent = (rfu_host.clients[i].recent << 1) | (dlen != 0);
         if (rfu_host.clients[i].devid && dlen != 0) {
+          const u8 *pdata = rfu_host_pkt(i, 0).data;
           RFU_DEBUG_LOG("Host reads data from client buffer (%d bytes)\n", dlen);
-          // Accumulate into temp buffer
-          memcpy(&tmpbuf[bufbytes], &rfu_host.clients[i].pkts[0].data[0], dlen);
-          bufbytes += dlen;
+          for (j = 0; j < dlen; j++, bufbytes++) {
+            u32 *word = &rfu_buf[1 + bufbytes / 4];
+            if (!(bufbytes & 3))
+              *word = 0;
+            *word |= (u32)pdata[j] << (8 * (bufbytes & 3));
+          }
           // Update byte count header for this client
           rfu_buf[0] |= dlen << (8 + i * 5);
           // Discard front packet
-          memmove(&rfu_host.clients[i].pkts[0], &rfu_host.clients[i].pkts[1],
-                  3 * sizeof(rfu_host.clients[i].pkts[0]));
-          rfu_host.clients[i].pkts[3].datalen = 0;
+          rfu_host.clients[i].qhead = (rfu_host.clients[i].qhead + 1) & RFU_PKT_QUEUE_MASK;
+          rfu_host.clients[i].qcount--;
         }
       }
-      // Copy data into words into the RFU buffer.
-      for (i = 0; i < (bufbytes + 3) / 4; i++)
-        rfu_buf[cnt++] = leupack32(&tmpbuf[i*4]);
-      return cnt;
+      return cnt + (bufbytes + 3) / 4;
     }
     else if (rfu_state == RFU_STATE_CLIENT) {
       u32 cnt = 0;
-      u32 dlen = rfu_client.pkts[0].hblen;
+      u32 dlen = rfu_client_front_len();
+      if (dlen)
+        rfu_client.frame_reads++;
       RFU_DEBUG_LOG("Client reads data from host buffer (%d bytes)\n", dlen);
       rfu_buf[cnt++] = dlen;   // Header contains byte count.
       for (j = 0; j < (dlen + 3) / 4; j++)
-        rfu_buf[cnt++] = leupack32(&rfu_client.pkts[0].hdata[j*4]);
+        rfu_buf[cnt++] = leupack32(&rfu_client_pkt(0).hdata[j*4]);
+
+      // (Bytes past the packet are zero, not whatever the slot held before)
+      if (dlen & 3)
+        rfu_buf[cnt - 1] &= 0xFFFFFFFFu >> (8 * (4 - (dlen & 3)));
 
       // Move to the next packet
-      memmove(&rfu_client.pkts[0], &rfu_client.pkts[1], sizeof(rfu_client.pkts[0]) * 3);
-      rfu_client.pkts[3].hblen = 0;
+      if (dlen) {
+        rfu_client.qhead = (rfu_client.qhead + 1) & RFU_PKT_QUEUE_MASK;
+        rfu_client.qcount--;
+      }
       return cnt;
     }
     break;
@@ -557,18 +668,45 @@ static s32 rfu_process_command() {
   return 0;
 }
 
+// A client that answers steadily and has not answered this time yet.
+static bool rfu_host_client_late(u32 c) {
+  u32 bits = rfu_host.clients[c].recent, n = 0;
+  if (!rfu_host.clients[c].devid || rfu_host_front_len(c))
+    return false;
+  for (; bits; bits &= bits - 1)
+    n++;
+  return n >= RFU_HOST_STEADY_MIN;
+}
+
+// True while the host waits for the late answer of a steady client.
+static bool rfu_host_late() {
+  u32 i;
+  if (!rfu_late_cycles)
+    return false;
+  for (i = 0; i < 4; i++)
+    if (rfu_host_client_late(i) && rfu_host.clients[i].slack >= RFU_HOST_SLACK)
+      return true;
+  return false;
+}
+
 // Returns true if a Wait event can finish due to new data being available.
 static bool rfu_data_avail() {
   if (rfu_state == RFU_STATE_CLIENT) {
-    if (rfu_client.pkts[0].hblen != 0)
+    if (!rfu_client_front_len())
+      return false;
+    if (!rfu_client.frame_reads)
       return true;
+    return rfu_client.frame_reads < 2 && rfu_client.qcount > RFU_CLIENT_BACKLOG;
   }
   else if (rfu_state == RFU_STATE_HOST) {
-    // Returns true if any data from any client is available.
+    // Returns true if any data from any client is available (and no steady
+    // client is still to answer, while the host may wait for it).
     u32 i;
+    bool any = false;
     for (i = 0; i < 4; i++)
-      if (rfu_host.clients[i].devid && rfu_host.clients[i].pkts[0].datalen)
-        return true;
+      if (rfu_host.clients[i].devid && rfu_host_front_len(i))
+        any = true;
+    return any && !rfu_host_late();
   }
   return false;
 }
@@ -644,8 +782,12 @@ u32 rfu_transfer(u32 sent_value) {
     // and reverse the clock roles (the RFU becomes master).
     if (rfu_cmd == RFU_CMD_WAIT || rfu_cmd == RFU_CMD_RTX_WAIT || rfu_cmd == RFU_CMD_SEND_DATAW) {
       rfu_comstate = RFU_COMSTATE_WAITEVENT;
+      rfu_poll_cycles = RFU_POLL_CYCLES;   // Have a look right away
       rfu_timeout_cycles = rfu_timeout * (16777216 / 60);  // Frames to cycles
       rfu_resp_timeout = rfu_rtx_max * (16777216 / 60 / 6);  // RFU "frame" to cycles
+      rfu_late_cycles = RFU_HOST_WAIT_FRAMES * (16777216 / 60);
+      if (rfu_late_cycles >= rfu_timeout_cycles)
+        rfu_late_cycles = rfu_timeout_cycles ? rfu_timeout_cycles - 1 : 0;
     } else {
       rfu_comstate = rfu_plen ? RFU_COMSTATE_RESPDAT : RFU_COMSTATE_WAITCMD;
     }
@@ -681,6 +823,7 @@ u32 rfu_transfer(u32 sent_value) {
 
 // Gets called every frame for basic device updates.
 void rfu_frame_update() {
+  rfu_client.frame_reads = 0;
   // If device is in reset state, do nothing really.
   if (rfu_comstate != RFU_COMSTATE_RESET) {
     u32 i;
@@ -715,6 +858,32 @@ void rfu_frame_update() {
   }
 }
 
+// Handle peer disconnect, or full session stop when client_id < 0.
+void rfu_net_disconnect(int client_id) {
+  u32 i;
+  if (client_id < 0)
+    memset(rfu_peer_bcst, 0, sizeof(rfu_peer_bcst));
+  else if (client_id < MAX_RFU_PEERS)
+    rfu_peer_bcst[client_id].valid = 0;
+
+  if (rfu_state == RFU_STATE_CLIENT || rfu_state == RFU_STATE_CONNECTING) {
+    if (client_id < 0 || client_id == rfu_client.host_id) {
+      RFU_DEBUG_LOG("Host is gone, disconnecting\n");
+      memset(&rfu_client, 0, sizeof(rfu_client));
+      rfu_state = RFU_STATE_IDLE;
+    }
+  }
+  else if (rfu_state == RFU_STATE_HOST) {
+    for (i = 0; i < 4; i++) {
+      if (rfu_host.clients[i].devid &&
+          (client_id < 0 || rfu_host.clients[i].client_id == client_id)) {
+        RFU_DEBUG_LOG("Client slot %d is gone, disconnecting\n", i);
+        memset(&rfu_host.clients[i], 0, sizeof(rfu_host.clients[i]));
+      }
+    }
+  }
+}
+
 void rfu_net_receive(const void* buf, size_t len, uint16_t client_id) {
   // RFU1 header, just some minor sanity check really.
   if (len >= 12 && upack32((const u8*)buf) == NET_RFU_HEADER) {
@@ -728,7 +897,7 @@ void rfu_net_receive(const void* buf, size_t len, uint16_t client_id) {
     case NET_RFU_BROADCAST:
       // Fill the broadcast slot for the peer
       RFU_DEBUG_LOG("Got broadcast (client: #%d devID: %02x)\n", client_id, hdata);
-      if (client_id < MAX_RFU_PEERS) {
+      if (client_id < MAX_RFU_PEERS && len >= 12 + 6 * 4) {
         rfu_peer_bcst[client_id].device_id = hdata;
         rfu_peer_bcst[client_id].valid = 1;
         rfu_peer_bcst[client_id].ttl = 0xff;
@@ -796,10 +965,11 @@ void rfu_net_receive(const void* buf, size_t len, uint16_t client_id) {
         // Clear the client from the list
         u32 clnum = (hdata >> 16) & 0x3;
         u16 cldid = hdata & 0xffff;
-        if (rfu_host.clients[clnum].devid == cldid)
+        if (rfu_host.clients[clnum].devid == cldid &&
+            rfu_host.clients[clnum].client_id == client_id)
           memset(&rfu_host.clients[clnum], 0, sizeof(rfu_host.clients[clnum]));
       }
-      else if (rfu_state == RFU_STATE_CLIENT) {
+      else if (rfu_state == RFU_STATE_CLIENT && client_id == rfu_client.host_id) {
         // Go back to idle state!
         memset(&rfu_client, 0, sizeof(rfu_client));
         rfu_state = RFU_STATE_IDLE;
@@ -807,22 +977,23 @@ void rfu_net_receive(const void* buf, size_t len, uint16_t client_id) {
       break;
 
     case NET_RFU_HOST_SEND:
-      // Only possible if we are a client
-      if (rfu_state == RFU_STATE_CLIENT) {
+      /* Only possible if we are a client, and only from our host */
+      if (rfu_state == RFU_STATE_CLIENT && client_id == rfu_client.host_id) {
         u32 blen = hdata & 0x7f;
         if (len >= blen + 12) {
-          u32 i;
           // ACK the reception (so they know we are alive!)
           rfu_net_send_cmd(client_id, NET_RFU_CLIENT_ACK,
                            rfu_client.devid | (rfu_client.clnum << 16));
           // Receive data from the host. Queue que packet if possible
-          for (i = 0; i < 4; i++) {
-            if (!rfu_client.pkts[i].hblen) {
-              memcpy(&rfu_client.pkts[i].hdata, payl, blen);
-              rfu_client.pkts[i].hblen = blen;
-              RFU_DEBUG_LOG("Recv host packet (%d bytes) Q[#%d]\n", blen, i);
-              return;
+          // (an empty one carries nothing to queue)
+          if (rfu_client.qcount < RFU_PKT_QUEUE_SIZE) {
+            if (blen) {
+              memcpy(&rfu_client_pkt(rfu_client.qcount).hdata, payl, blen);
+              rfu_client_pkt(rfu_client.qcount).hblen = blen;
+              rfu_client.qcount++;
+              RFU_DEBUG_LOG("Recv host packet (%d bytes) Q[#%d]\n", blen, rfu_client.qcount - 1);
             }
+            return;
           }
           RFU_DEBUG_LOG("Client dropped a host packet\n");
         }
@@ -832,25 +1003,32 @@ void rfu_net_receive(const void* buf, size_t len, uint16_t client_id) {
     case NET_RFU_CLIENT_SEND:
       // Only available when we are hosting
       if (rfu_state == RFU_STATE_HOST) {
-        u32 i;
         u16 cdevid = hdata & 0xffff;
         u32 clid = (hdata >> 16) & 0x3;
         u32 blen = hdata >> 24;
 
-        // Validate the slot with device ID
-        if (rfu_host.clients[clid].devid == cdevid) {
+        /* Validate the slot with device ID and sender (and the size: the packet
+           says it, and a client never sends more than 16 bytes) */
+        if (cdevid && rfu_host.clients[clid].devid == cdevid &&
+            rfu_host.clients[clid].client_id == client_id &&
+            blen <= sizeof(rfu_host.clients[clid].pkts[0].data) &&
+            len >= blen + 12) {
           rfu_host.clients[clid].clttl = 0;   // Account for packet reception
-          for (i = 0; i < 4; i++) {
-            if (!rfu_host.clients[clid].pkts[i].datalen) {
-              memcpy(rfu_host.clients[clid].pkts[i].data, payl, blen);
-              rfu_host.clients[clid].pkts[i].datalen = blen;
-              RFU_DEBUG_LOG("Recv client packet (%d bytes) Q[#%d]\n", blen, i);
-              return;
+          // (an empty packet carries nothing to queue)
+          if (rfu_host.clients[clid].qcount < RFU_PKT_QUEUE_SIZE) {
+            if (blen) {
+              const u32 q = rfu_host.clients[clid].qcount;
+              memcpy(rfu_host_pkt(clid, q).data, payl, blen);
+              rfu_host_pkt(clid, q).datalen = blen;
+              rfu_host.clients[clid].qcount++;
+              RFU_DEBUG_LOG("Recv client packet (%d bytes) Q[#%d]\n", blen, q);
             }
+            return;
           }
           RFU_DEBUG_LOG("Host dropped a client packet\n");
         }
       }
+      break;
 
     case NET_RFU_CLIENT_ACK:
       // Should only happen when hosting
@@ -858,9 +1036,11 @@ void rfu_net_receive(const void* buf, size_t len, uint16_t client_id) {
         u32 devid = hdata & 0xffff;
         u32 clid = (hdata >> 16) & 0x3;
 
-        if (rfu_host.clients[clid].devid == devid)
+        if (devid && rfu_host.clients[clid].devid == devid &&
+            rfu_host.clients[clid].client_id == client_id)
           rfu_host.clients[clid].clttl = 0;   // Account for packet reception
       }
+      break;
     };
   } else {
     RFU_DEBUG_LOG("Drop malformed packet\n");
@@ -881,11 +1061,16 @@ bool rfu_update(unsigned cycles) {
      * rfu_peer_bcst[] and other rfu_* globals.  All reads below must
      * re-fetch these globals after this point - do NOT cache rfu_state
      * etc. into a local across this call. */
-    netpacket_poll_receive();
+    rfu_poll_cycles += cycles;
+    if (rfu_poll_cycles >= RFU_POLL_CYCLES) {
+      rfu_poll_cycles = 0;
+      netpacket_poll_receive();
+    }
 
     // Check if we are running our of time to respond.
     rfu_timeout_cycles -= MIN(cycles, rfu_timeout_cycles);
     rfu_resp_timeout   -= MIN(cycles, rfu_resp_timeout);
+    rfu_late_cycles    -= MIN(cycles, rfu_late_cycles);
 
     // Wait for GBA to go into slave mode before finishing the wait!
     if ((read_ioreg(REG_SIOCNT) & 0x1) == 0) {
@@ -907,7 +1092,7 @@ bool rfu_update(unsigned cycles) {
         rfu_plen = 2;
         rfu_comstate = RFU_COMSTATE_WAITRESP;
       }
-      else if (rfu_state == RFU_STATE_HOST && !rfu_resp_timeout) {
+      else if (rfu_state == RFU_STATE_HOST && !rfu_resp_timeout && !rfu_host_late()) {
         // We "retransmitted" the message N times (not really, but the equivalent
         // time has elapsed) and we simulate a lack of client response.
         rfu_buf[0] = 0x99660000 | RFU_CMD_RESP_DATA | (1 << 8);
@@ -915,6 +1100,13 @@ bool rfu_update(unsigned cycles) {
         rfu_buf[2] = 0x80000000;
         rfu_cnt = 0;
         rfu_plen = 3;
+        // The late answers of steady clients will queue up (RFU_HOST_SLACK).
+        {
+          u32 i;
+          for (i = 0; i < 4; i++)
+            if (rfu_host_client_late(i) && rfu_host.clients[i].slack < 255)
+              rfu_host.clients[i].slack++;
+        }
         rfu_comstate = RFU_COMSTATE_WAITRESP;
       }
       else if (!rfu_timeout_cycles) {

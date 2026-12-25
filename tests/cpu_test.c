@@ -1,0 +1,654 @@
+/* CPU regression test: a mock frontend runs small synthetic programs and
+ * checks the words they leave at the start of EWRAM (or two pixels of the
+ * last frame), once on the interpreter and once on the dynarec the test
+ * was built with.
+ *
+ *   make -C tests cpu
+ *   make -C tests cpu HAVE_DYNAREC=1 CPU_ARCH=arm \
+ *        TEST_CC=arm-linux-gnueabihf-gcc \
+ *        TEST_RUN="qemu-arm-static -L /usr/arm-linux-gnueabihf"
+ *
+ * Each program is ARMv4T machine code placed at 0x080000C0, entered in
+ * ARM state; its source is in the comment above it. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "libretro.h"
+#ifndef _WIN32
+#include <signal.h>
+#include <unistd.h>
+#endif
+
+typedef unsigned int u32;
+
+#define ROM_PATH "cpu_test.gba"
+
+/* A PUSH whose stack pointer is in an ignored region runs the
+ * instruction after it.
+ *
+ *   mov r0, #0x1F;  msr cpsr_c, r0;  ldr sp, =0x03007F00
+ *   adr r0, t + 1;  bx r0
+ * .thumb
+ * t: mov r4, #0;  mov r5, #0;  mov r6, sp
+ *   ldr r0, =0x09000100;  mov sp, r0;  push {r0, lr}
+ *   add r4, #1;  add r4, #1
+ *   ldr r0, =0x00000100;  mov sp, r0;  push {lr}
+ *   add r5, #1;  add r5, #1
+ *   mov sp, r6;  ldr r1, =0x02000000
+ *   str r4, [r1];  str r5, [r1, #4]
+ * 1: b 1b */
+static const u32 code_store_ignore[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd028, 0xe28f0001, 0xe12fff10, 0x25002400,
+   0x4808466e, 0xb5014685, 0x34013401, 0x46854806, 0x3501b500, 0x46b53501,
+   0x600c4904, 0xe7fe604d, 0x03007f00, 0x09000100, 0x00000100, 0x02000000,
+};
+
+/* The flags survive a direct branch, which is where a block checks its
+ * cycle budget. Word 0 counts wrong flags, word 1 counts passes. The
+ * _irq variants run with the V-blank and H-blank interrupts enabled, so
+ * the budget check also enters and leaves an interrupt.
+ *
+ *   (IRQ and SYS stacks; r5 = 0x02000000, r4 = 0, r7 = 0)
+ *   (_irq: handler at 0x03007FFC, DISPSTAT = 0x18, IE = 3, IME = 1)
+ * loop:
+ *   cmp r6, r6;  b 1f
+ * 1: addne r4, r4, #1;  addcc r4, r4, #1
+ *   mov r0, #0;  subs r0, r0, #1;  b 2f
+ * 2: addpl r4, r4, #1;  addcs r4, r4, #1
+ *   add r7, r7, #1;  str r4, [r5];  str r7, [r5, #4];  b loop
+ * handler:
+ *   ldr r0, =0x04000200;  ldrh r1, [r0, #2];  strh r1, [r0, #2];  bx lr
+ *
+ * The Thumb variants use conditional branches around "add r4, #1". */
+static const u32 code_flags_arm[] = {
+   0xe3a00012, 0xe121f000, 0xe59fd05c, 0xe3a0001f, 0xe121f000, 0xe59fd054,
+   0xe3a08402, 0xe1a05008, 0xe3a04000, 0xe3a07000, 0xe1560006, 0xeaffffff,
+   0x12844001, 0x32844001, 0xe3a00000, 0xe2500001, 0xeaffffff, 0x52844001,
+   0x22844001, 0xe2877001, 0xe5854000, 0xe5857004, 0xeafffff2, 0xe59f0010,
+   0xe1d010b2, 0xe1c010b2, 0xe12fff1e, 0x03007fa0, 0x03007f00, 0x04000200,
+};
+static const u32 code_flags_thumb[] = {
+   0xe3a00012, 0xe121f000, 0xe59fd054, 0xe3a0001f, 0xe121f000, 0xe59fd04c,
+   0xe3a08402, 0xe1a05008, 0xe3a04000, 0xe3a07000, 0xe28f0001, 0xe12fff10,
+   0xe7ff42b6, 0x3401d000, 0x3401d200, 0x38012000, 0xd400e7ff, 0xd3003401,
+   0x37013401, 0x606f602c, 0x0000e7ee, 0xe59f0010, 0xe1d010b2, 0xe1c010b2,
+   0xe12fff1e, 0x03007fa0, 0x03007f00, 0x04000200,
+};
+static const u32 code_flags_arm_irq[] = {
+   0xe3a00012, 0xe121f000, 0xe59fd088, 0xe3a0001f, 0xe121f000, 0xe59fd080,
+   0xe3a08402, 0xe1a05008, 0xe3a04000, 0xe3a07000, 0xe59f0070, 0xe28f1054,
+   0xe5801000, 0xe3a00301, 0xe3a01018, 0xe1c010b4, 0xe59f005c, 0xe3a01003,
+   0xe1c010b0, 0xe3a01001, 0xe1c010b8, 0xe1560006, 0xeaffffff, 0x12844001,
+   0x32844001, 0xe3a00000, 0xe2500001, 0xeaffffff, 0x52844001, 0x22844001,
+   0xe2877001, 0xe5854000, 0xe5857004, 0xeafffff2, 0xe59f0014, 0xe1d010b2,
+   0xe1c010b2, 0xe12fff1e, 0x03007fa0, 0x03007f00, 0x03007ffc, 0x04000200,
+};
+static const u32 code_flags_thumb_irq[] = {
+   0xe3a00012, 0xe121f000, 0xe59fd080, 0xe3a0001f, 0xe121f000, 0xe59fd078,
+   0xe3a08402, 0xe1a05008, 0xe3a04000, 0xe3a07000, 0xe59f0068, 0xe28f104c,
+   0xe5801000, 0xe3a00301, 0xe3a01018, 0xe1c010b4, 0xe59f0054, 0xe3a01003,
+   0xe1c010b0, 0xe3a01001, 0xe1c010b8, 0xe28f0001, 0xe12fff10, 0xe7ff42b6,
+   0x3401d000, 0x3401d200, 0x38012000, 0xd400e7ff, 0xd3003401, 0x37013401,
+   0x606f602c, 0x0000e7ee, 0xe59f0014, 0xe1d010b2, 0xe1c010b2, 0xe12fff1e,
+   0x03007fa0, 0x03007f00, 0x03007ffc, 0x04000200,
+};
+
+/* Indirect branches reach the current code of their target. Word 0 sums
+ * the results of 8 calls to a Thumb function in IWRAM, then 8 more after
+ * its first instruction is rewritten; word 1 sums 16 calls that alternate
+ * between two ARM functions through a table.
+ *
+ *   ldr r4, =0x03000100;  (copy "mov r0, #5; bx lr" from fn to [r4])
+ *   mov r5, #0;  mov r6, #8
+ * 1: add r0, r4, #1;  mov lr, pc;  bx r0
+ *   add r5, r5, r0;  subs r6, r6, #1;  bne 1b
+ *   ldr r1, =0x2009;  strh r1, [r4]       (now "mov r0, #9")
+ *   mov r6, #8
+ * 2: (same loop);  str r5, [r8]
+ *   mov r5, #0;  mov r6, #16
+ * 3: and r0, r6, #1;  adr r1, tbl;  ldr r0, [r1, r0, lsl #2]
+ *   mov lr, pc;  mov pc, r0
+ *   add r5, r5, r0;  subs r6, r6, #1;  bne 3b
+ *   str r5, [r8, #4]
+ * 4: b 4b
+ * fa: mov r0, #3;  bx lr
+ * fb: mov r0, #7;  bx lr
+ * tbl: .word fa, fb */
+static const u32 code_indirect[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd0ac, 0xe3a08402, 0xe59f40a8, 0xe28f009c,
+   0xe1d010b0, 0xe1c410b0, 0xe1d010b2, 0xe1c410b2, 0xe3a05000, 0xe3a06008,
+   0xe2840001, 0xe1a0e00f, 0xe12fff10, 0xe0855000, 0xe2566001, 0x1afffff9,
+   0xe59f1074, 0xe1c410b0, 0xe3a06008, 0xe2840001, 0xe1a0e00f, 0xe12fff10,
+   0xe0855000, 0xe2566001, 0x1afffff9, 0xe5885000, 0xe3a05000, 0xe3a06010,
+   0xe2060001, 0xe28f102c, 0xe7910100, 0xe1a0e00f, 0xe1a0f000, 0xe0855000,
+   0xe2566001, 0x1afffff7, 0xe5885004, 0xeafffffe, 0xe3a00003, 0xe12fff1e,
+   0xe3a00007, 0xe12fff1e, 0x08000160, 0x08000168, 0x47702005, 0x03007f00,
+   0x03000100, 0x00002009,
+};
+
+/* SWP and SWPB at an unmapped I/O address read the open bus, which holds
+ * the instruction two ahead of them.
+ *
+ *   ldr r8, =0x02000000;  ldr r3, =0x04000800;  mov r1, #0x55
+ *   swp r0, r1, [r3];  str r0, [r8]
+ *   swpb r2, r1, [r3];  str r2, [r8, #4]
+ * 1: b 1b */
+static const u32 code_swap_open[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd01c, 0xe3a08402, 0xe59f3018, 0xe3a01055,
+   0xe1030091, 0xe5880000, 0xe1432091, 0xe5882004, 0xeafffffe, 0x03007f00,
+   0x04000800,
+};
+
+/* An unconditional branch that follows another one, and is reached by a
+ * branch, still spends its cycles: a "b ." there lets the frame end.
+ *
+ *   ldr r8, =0x02000000;  mov r1, #0x2A;  str r1, [r8]
+ *   cmp r1, #0x2A;  beq done
+ *   b other
+ * done: b done
+ * other: b other */
+static const u32 code_branch_pair[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd01c, 0xe3a08402, 0xe3a0102a, 0xe5881000,
+   0xe351002a, 0x0a000000, 0xea000000, 0xeafffffe, 0xeafffffe, 0x03007f00,
+};
+
+/* Loads above the address space and from the unmirrored part of the I/O
+ * region read the open bus, which holds the instruction two ahead.
+ *
+ *   ldr r8, =0x02000000;  mov r3, #0x10000000;  ldr r4, =0x04010000
+ *   ldr r0, [r3];  str r0, [r8]
+ *   ldr r1, [r4];  str r1, [r8, #4]
+ * 1: b 1b */
+static const u32 code_open_bus[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd01c, 0xe3a08402, 0xe3a03201, 0xe59f4014,
+   0xe5930000, 0xe5880000, 0xe5941000, 0xe5881004, 0xeafffffe, 0x03007f00,
+   0x04010000,
+};
+
+/* With a blank save and no EEPROM, a halfword read at an odd backup
+ * address sees the byte on both halves of the bus, rotated, and region
+ * 0x0D reads as cartridge space past the end of the ROM.
+ *
+ *   ldr r8, =0x02000000;  mov r3, #0x0E000000;  mov r4, #0x0D000000
+ *   ldrh r0, [r3, #1];  str r0, [r8]
+ *   ldr r1, [r4];  str r1, [r8, #4]
+ * 1: b 1b */
+static const u32 code_cart_bus[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd01c, 0xe3a08402, 0xe3a0340e, 0xe3a0440d,
+   0xe1d300b1, 0xe5880000, 0xe5941000, 0xe5881004, 0xeafffffe, 0x03007f00,
+};
+
+/* Past the end of the ROM the cartridge bus holds the address: an aligned
+ * and an unaligned load of the same word see the same halfwords.
+ *
+ *   ldr r8, =0x02000000;  mov r3, #0x09000000
+ *   ldr r0, [r3];  str r0, [r8]
+ *   ldr r1, [r3, #1];  str r1, [r8, #4]
+ * 1: b 1b */
+static const u32 code_past_rom[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd018, 0xe3a08402, 0xe3a03409, 0xe5930000,
+   0xe5880000, 0xe5931001, 0xe5881004, 0xeafffffe, 0x03007f00,
+};
+
+/* A 1 MiB ROM appears four times; the bus holds the address after that.
+ *
+ *   ldr r8, =0x02000000
+ *   ldr r3, =0x08300000;  ldr r0, [r3];  str r0, [r8]
+ *   ldr r3, =0x08400000;  ldr r1, [r3];  str r1, [r8, #4]
+ * 1: b 1b */
+static const u32 code_small_rom[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd01c, 0xe3a08402, 0xe3a03683, 0xe5930000,
+   0xe5880000, 0xe3a03521, 0xe5931000, 0xe5881004, 0xeafffffe, 0x03007f00,
+};
+
+/* A word store to an odd palette address lands on the aligned word, and a
+ * byte store to OAM is ignored.
+ *
+ *   ldr r8, =0x02000000;  ldr r1, =0x11223344;  mov r2, #0x77
+ *   mov r3, #0x05000000;  str r1, [r3, #0x21];  ldr r0, [r3, #0x20]
+ *   str r0, [r8]
+ *   mov r3, #0x07000000;  str r1, [r3, #0x40];  strb r2, [r3, #0x40]
+ *   ldr r0, [r3, #0x40];  str r0, [r8, #4]
+ * 1: b 1b */
+static const u32 code_video_store[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd030, 0xe3a08402, 0xe59f102c, 0xe3a02077,
+   0xe3a03405, 0xe5831021, 0xe5930020, 0xe5880000, 0xe3a03407, 0xe5831040,
+   0xe5c32040, 0xe5930040, 0xe5880004, 0xeafffffe, 0x03007f00, 0x11223344,
+};
+
+/* Only 16 bit writes reach an EEPROM: after a word and a byte store,
+ * region 0x0D still reads as cartridge space past the end of the ROM.
+ *
+ *   ldr r8, =0x02000000;  mov r3, #0x0D000000;  mov r1, #1
+ *   str r1, [r3];  ldr r0, [r3];  str r0, [r8]
+ *   strb r1, [r3];  ldr r0, [r3];  str r0, [r8, #4]
+ * 1: b 1b */
+static const u32 code_eeprom_store[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd024, 0xe3a08402, 0xe3a0340d, 0xe3a01001,
+   0xe5831000, 0xe5930000, 0xe5880000, 0xe5c31000, 0xe5930000, 0xe5880004,
+   0xeafffffe, 0x03007f00,
+};
+
+/* A byte store lands on both halves of a BG halfword and is ignored in
+ * OBJ memory, which starts at 0x14000 in the bitmap modes and at 0x10000
+ * otherwise. Word 0 is the word at 0x06010000, word 1 mixes the words at
+ * 0x06014000 and 0x06013FFC.
+ *
+ *   ldr r1, =0x11223344;  mov r2, #0x77;  mov r4, #0x04000000
+ *   ldr r3, =0x06010000
+ *   mov r0, #0;  strh r0, [r4]            (mode 0)
+ *   str r1, [r3];  strb r2, [r3]
+ *   mov r0, #3;  strh r0, [r4]            (mode 3)
+ *   strb r2, [r3, #3];  ldr r0, [r3];  str r0, [r8]
+ *   ldr r3, =0x06014000;  str r1, [r3];  strb r2, [r3]
+ *   sub r3, r3, #4;  str r1, [r3]
+ *   mov r0, #0;  strh r0, [r4]            (mode 0)
+ *   strb r2, [r3];  add r3, r3, #4
+ *   ldr r0, [r3];  ldr r5, [r3, #-4];  eor r0, r0, r5, ror #8
+ *   str r0, [r8, #4]
+ * 1: b 1b */
+static const u32 code_obj_byte_store[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd06c, 0xe3a08402, 0xe59f1068, 0xe3a02077,
+   0xe3a04301, 0xe59f3060, 0xe3a00000, 0xe1c400b0, 0xe5831000, 0xe5c32000,
+   0xe3a00003, 0xe1c400b0, 0xe5c32003, 0xe5930000, 0xe5880000, 0xe59f303c,
+   0xe5831000, 0xe5c32000, 0xe2433004, 0xe5831000, 0xe3a00000, 0xe1c400b0,
+   0xe5c32000, 0xe2833004, 0xe5930000, 0xe5135004, 0xe0200465, 0xe5880004,
+   0xeafffffe, 0x03007f00, 0x11223344, 0x06010000, 0x06014000,
+};
+
+/* Every word an LDM loads from the open bus is the instruction two ahead
+ * of it: above the address space, and from a write-only I/O register.
+ *
+ *   ldr r8, =0x02000000;  mov r3, #0x10000000;  ldr r4, =0x04000010
+ *   ldmia r3, {r0, r1};  str r1, [r8]
+ *   ldmia r4, {r0, r1};  str r1, [r8, #4]
+ * 1: b 1b */
+static const u32 code_block_open[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd01c, 0xe3a08402, 0xe3a03201, 0xe59f4014,
+   0xe8930003, 0xe5881000, 0xe8940003, 0xe5881004, 0xeafffffe, 0x03007f00,
+   0x04000010,
+};
+
+/* A brightened layer shows a palette store on the very next line: the
+ * screen is filled with color 1 at half brightness, turned green on line
+ * 50 with a 16 bit store and back to red after the last line with a 32
+ * bit one. The pixels checked are on lines 10 and 100.
+ *
+ *   r4 = 0x04000000, r5 = 0x05000000, r6 = 0x06000000
+ *   ldr r0, =0x11111111;  mov r1, #8
+ * 1: str r0, [r6], #4;  subs r1, r1, #1;  bne 1b      (tile 0)
+ *   mov r0, #0x1F;  strh r0, [r5, #2]                 (color 1)
+ *   mov r0, #0x0800;  strh r0, [r4, #8]               (BG0CNT)
+ *   mov r0, #0x81;  strh r0, [r4, #0x50]              (BLDCNT)
+ *   mov r0, #8;  strh r0, [r4, #0x54]                 (BLDY)
+ *   mov r0, #0x0100;  strh r0, [r4]                   (DISPCNT)
+ *   mov r7, #0x3E0;  mov r8, #0x001F0000
+ * 2: ldrh r0, [r4, #6];  cmp r0, #50;  bne 2b;  strh r7, [r5, #2]
+ * 3: ldrh r0, [r4, #6];  cmp r0, #161;  bne 3b;  str r8, [r5]
+ *   b 2b */
+static const u32 code_fade[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd070, 0xe3a04301, 0xe3a05405, 0xe3a06406,
+   0xe59f0064, 0xe3a01008, 0xe4860004, 0xe2511001, 0x1afffffc, 0xe3a0001f,
+   0xe1c500b2, 0xe3a00b02, 0xe1c400b8, 0xe3a00081, 0xe1c405b0, 0xe3a00008,
+   0xe1c405b4, 0xe3a00c01, 0xe1c400b0, 0xe3a07e3e, 0xe3a0881f, 0xe1d400b6,
+   0xe3500032, 0x1afffffc, 0xe1c570b2, 0xe1d400b6, 0xe35000a1, 0x1afffffc,
+   0xe5858000, 0xeafffff6, 0x03007f00, 0x11111111,
+};
+
+/* Block transfers: an ARM and a Thumb function that save, change and
+ * restore registers and return by loading the PC, then blocks that
+ * straddle the end of EWRAM and of IWRAM, are loaded from the cartridge,
+ * stored to and loaded from VRAM and OAM, stored to I/O, and that load
+ * their own base register. Each word is a sum of what was read back.
+ *
+ *   r0-r3 = 0x11111111, 0x22220000, 0x00333300, 0x44000044;  r11 = 0
+ *   bl fa;  add r11, r11, r4;  add r11, r11, r7, ror #3
+ *   ldr r9, =0x0203FFF8;  stmia r9, {r0-r3};  ldmia r9, {r4-r7}
+ *   add r11, r11, r5, ror #5;  add r11, r11, r6, ror #7
+ *   mov r9, #0x08000000;  ldmia r9!, {r4, r5}
+ *   add r11, r11, r4;  add r11, r11, r9
+ *   ldr r9, =0x06000100;  stmia r9!, {r0-r3};  ldmdb r9, {r4-r7}
+ *   add r11, r11, r4, ror #9;  add r11, r11, r7, ror #11
+ *   ldr r9, =0x07000040;  stmia r9, {r2, r3};  ldmia r9, {r5, r6}
+ *   add r11, r11, r6, ror #13
+ *   ldr r9, =0x04000020;  stmia r9, {r0, r1}
+ *   ldr r9, =0x03000100;  stmia r9, {r1, r2, r3};  ldmia r9, {r5, r9, r10}
+ *   add r11, r11, r9, ror #15;  add r11, r11, r10, ror #17
+ *   mov r8, #0x02000000;  str r11, [r8];  adr r0, t + 1;  bx r0
+ * fa: stmfd sp!, {r4-r7, lr};  add r4, r0, r1;  add r7, r2, r3
+ *   stmfd sp!, {r4, r7};  mov r4, #0;  mov r7, #0;  ldmfd sp!, {r4, r7}
+ *   add sp, sp, #16;  ldmfd sp!, {pc}
+ * .thumb
+ * t: ldr r0, =0x55550000;  ldr r1, =0x00006666;  mov r6, #0
+ *   bl ft;  add r6, r4;  add r6, r5
+ *   ldr r3, =0x03007FFC;  stmia r3!, {r0, r1};  sub r3, #8
+ *   ldmia r3!, {r4, r5};  lsl r5, r5, #3
+ *   add r6, r5;  add r6, r4;  add r6, r3
+ *   ldr r3, =0x02000004;  str r6, [r3]
+ * 1: b 1b
+ * ft: push {r4, r5, lr};  add r4, r0, r1;  lsl r5, r4, #1
+ *   push {r4, r5};  mov r4, #0;  mov r5, #0;  pop {r4, r5}
+ *   add sp, #8;  pop {pc} */
+static const u32 code_block[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd0b4, 0xe59f00b4, 0xe59f10b4, 0xe59f20b4,
+   0xe59f30b4, 0xe3a0b000, 0xeb00001e, 0xe08bb004, 0xe08bb1e7, 0xe59f90a4,
+   0xe889000f, 0xe89900f0, 0xe08bb2e5, 0xe08bb3e6, 0xe3a09302, 0xe8b90030,
+   0xe08bb004, 0xe08bb009, 0xe59f9084, 0xe8a9000f, 0xe91900f0, 0xe08bb4e4,
+   0xe08bb5e7, 0xe59f9074, 0xe889000c, 0xe8990060, 0xe08bb6e6, 0xe59f9068,
+   0xe8890003, 0xe59f9064, 0xe889000e, 0xe8990620, 0xe08bb7e9, 0xe08bb8ea,
+   0xe3a08402, 0xe588b000, 0xe28f004d, 0xe12fff10, 0xe92d40f0, 0xe0804001,
+   0xe0827003, 0xe92d0090, 0xe3a04000, 0xe3a07000, 0xe8bd0090, 0xe28dd010,
+   0xe8bd8000, 0x03007f00, 0x11111111, 0x22220000, 0x00333300, 0x44000044,
+   0x0203fff8, 0x06000100, 0x07000040, 0x04000020, 0x03000100, 0x490e480d,
+   0xf0002600, 0x1936f80d, 0x4b0c1976, 0x3b08c303, 0x00edcb30, 0x19361976,
+   0x4b0918f6, 0xe7fe601e, 0x1844b530, 0xb4300065, 0x25002400, 0xb002bc30,
+   0x46c0bd00, 0x55550000, 0x00006666, 0x03007ffc, 0x02000004,
+};
+
+/* A block store over code that already ran is noticed: the function in
+ * IWRAM returns 1, then 2 once its first instruction is replaced.
+ *
+ *   mov r8, #0x02000000;  ldr r9, =0x03000200
+ *   ldr r4, =0xE3A00001 (mov r0, #1);  ldr r5, =0xE12FFF1E (bx lr)
+ *   stmia r9, {r4, r5};  mov lr, pc;  bx r9;  str r0, [r8]
+ *   add r4, r4, #1
+ *   stmia r9, {r4, r5};  mov lr, pc;  bx r9;  str r0, [r8, #4]
+ * 1: b 1b */
+static const u32 code_block_smc[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd034, 0xe3a08402, 0xe59f9030, 0xe59f4030,
+   0xe59f5030, 0xe8890030, 0xe1a0e00f, 0xe12fff19, 0xe5880000, 0xe2844001,
+   0xe8890030, 0xe1a0e00f, 0xe12fff19, 0xe5880004, 0xeafffffe, 0x03007f00,
+   0x03000200, 0xe3a00001, 0xe12fff1e,
+};
+
+/* The fade test above with block stores to the palette: colors 0 to 3
+ * are stored with STMIA, color 1 green on line 50 and red after the last
+ * line.
+ *
+ *   (setup as above)
+ *   mov r7, #0x03E00000;  mov r8, #0;  mov r9, #0x001F0000;  mov r10, #0
+ * 2: ldrh r0, [r4, #6];  cmp r0, #50;  bne 2b;  stmia r5, {r7, r8}
+ * 3: ldrh r0, [r4, #6];  cmp r0, #161;  bne 3b;  stmia r5, {r9, r10}
+ *   b 2b */
+static const u32 code_fade_block[] = {
+   0xe3a0001f, 0xe121f000, 0xe59fd078, 0xe3a04301, 0xe3a05405, 0xe3a06406,
+   0xe59f006c, 0xe3a01008, 0xe4860004, 0xe2511001, 0x1afffffc, 0xe3a0001f,
+   0xe1c500b2, 0xe3a00b02, 0xe1c400b8, 0xe3a00081, 0xe1c405b0, 0xe3a00008,
+   0xe1c405b4, 0xe3a00c01, 0xe1c400b0, 0xe3a0763e, 0xe3a08000, 0xe3a0981f,
+   0xe3a0a000, 0xe1d400b6, 0xe3500032, 0x1afffffc, 0xe8850180, 0xe1d400b6,
+   0xe35000a1, 0x1afffffc, 0xe8850600, 0xeafffff6, 0x03007f00, 0x11111111,
+};
+
+/* A store that enables a pending interrupt is followed by the interrupt,
+ * not by the instructions after it: the H-blank interrupt is pending when
+ * IME is set, and the handler records how far r4 got (ARM, then Thumb).
+ *
+ *   (IRQ and SYS stacks, handler at 0x03007FFC)
+ *   mov r8, #0x02000000;  ldr r9, =0x04000200;  mov r10, #0x04000000
+ *   mov r0, #0x10;  strh r0, [r10, #4];  mov r0, #2;  strh r0, [r9]
+ * 1: ldrh r0, [r9, #2];  tst r0, #2;  beq 1b
+ *   mov r4, #0;  mov r0, #1;  str r0, [r9, #8]
+ *   add r4, r4, #1  (four times)
+ * 2: tst r4, #0x100;  beq 2b;  str r5, [r8];  adr r0, t + 1;  bx r0
+ * handler: mov r5, r4;  orr r4, r4, #0x100;  ldr r0, =0x04000200
+ *   mov r1, #0;  strh r1, [r0, #8];  mov r1, #2;  strh r1, [r0, #2]
+ *   bx lr
+ * .thumb
+ * t: (the same, storing r5 to 0x02000004)
+ * 3: b 3b */
+static const u32 code_irq_store[] = {
+   0xe3a00012, 0xe121f000, 0xe59fd06c, 0xe3a0001f, 0xe121f000, 0xe59fd064,
+   0xe3a08402, 0xe59f9060, 0xe3a0a301, 0xe28f0060, 0xe59f1058, 0xe5810000,
+   0xe3a00010, 0xe1ca00b4, 0xe3a00002, 0xe1c900b0, 0xe1d900b2, 0xe3100002,
+   0x0afffffc, 0xe3a04000, 0xe3a00001, 0xe5890008, 0xe2844001, 0xe2844001,
+   0xe2844001, 0xe2844001, 0xe3140c01, 0x0afffffd, 0xe5885000, 0xe28f0035,
+   0xe12fff10, 0x03007fa0, 0x03007f00, 0x04000200, 0x03007ffc, 0xe1a05004,
+   0xe3844c01, 0xe59f0010, 0xe3a01000, 0xe1c010b8, 0xe3a01002, 0xe1c010b2,
+   0xe12fff1e, 0x04000200, 0x8858464b, 0x42082102, 0x2400d0fb, 0x81182001,
+   0x34013401, 0x34013401, 0x420c0201, 0x4640d0fd, 0xe7fe6045,
+};
+
+/* Leaving GPIO mode through RCNT with SIOCNT already set up for
+ * multiplayer enters multiplayer mode: SIOCNT shows all units ready.
+ *
+ *   mov r8, #0x02000000;  ldr r9, =0x04000120
+ *   mov r0, #0x8000;  strh r0, [r9, #0x14]            (RCNT)
+ *   mov r0, #0x2000;  strh r0, [r9, #8]               (SIOCNT)
+ *   ldrh r1, [r9, #8];  str r1, [r8]
+ *   mov r0, #0;  strh r0, [r9, #0x14]
+ *   ldrh r1, [r9, #8];  str r1, [r8, #4]
+ * 1: b 1b */
+static const u32 code_rcnt_multi[] = {
+   0xe3a08402, 0xe59f9028, 0xe3a00902, 0xe1c901b4, 0xe3a00a02, 0xe1c900b8,
+   0xe1d910b8, 0xe5881000, 0xe3a00000, 0xe1c901b4, 0xe1d910b8, 0xe5881004,
+   0xeafffffe, 0x04000120,
+};
+
+struct cpu_case
+{
+   const char *name;
+   const u32 *code;
+   unsigned words;
+   unsigned frames;
+   unsigned rom_size;
+   int counts;        /* 0: expect[] exact; 1: word 0 == 0, word 1 != 0;
+                         2: expect[] are RGB565 pixels of the last frame */
+   u32 expect[2];
+};
+
+#define CASE(n, c, f, k, e0, e1) \
+   { n, c, sizeof(c) / sizeof(c[0]), f, 0x10000, k, { e0, e1 } }
+#define CASE_1M(n, c, f, k, e0, e1) \
+   { n, c, sizeof(c) / sizeof(c[0]), f, 0x100000, k, { e0, e1 } }
+
+static const struct cpu_case cases[] = {
+   CASE("store to an ignored region", code_store_ignore,  4, 0, 2, 2),
+   CASE("indirect branches",          code_indirect,      4, 0, 112, 80),
+   CASE("swap on the open bus",       code_swap_open,     4, 0,
+         0xe1432091, 0xfe),
+   CASE("branch after a branch",      code_branch_pair,   4, 0, 0x2A, 0),
+   CASE("open bus loads",             code_open_bus,      4, 0,
+         0xe5941000, 0xeafffffe),
+   CASE("backup and EEPROM region loads", code_cart_bus,  4, 0,
+         0xff0000ff, 0x00010000),
+   CASE("loads past the end of the ROM", code_past_rom,   4, 0,
+         0x00010000, 0x00000100),
+   CASE_1M("loads from a 1 MiB ROM",  code_small_rom,     4, 0,
+         0xea00002e, 0x00010000),
+   CASE("video memory stores",        code_video_store,   4, 0,
+         0x11223344, 0x11223344),
+   CASE("EEPROM region stores",       code_eeprom_store,  4, 0,
+         0x00010000, 0x00010000),
+   CASE("byte stores to OBJ memory",  code_obj_byte_store, 4, 0,
+         0x77773344, 0x11223344 ^ 0x44112233),
+   CASE("open bus block loads",       code_block_open,    4, 0,
+         0xe8940003, 0xeafffffe),
+   CASE("palette stores under a fade", code_fade,          8, 2,
+         0xf3ef, 0x7fcf),
+   CASE("block transfers",            code_block,         4, 0,
+         0xa8203903, 0x5858e666),
+   CASE("block store over code",      code_block_smc,     4, 0, 1, 2),
+   CASE("palette block stores under a fade", code_fade_block, 8, 2,
+         0xf3ef, 0x7fcf),
+   CASE("store that enables an interrupt", code_irq_store, 6, 0, 0, 0),
+   CASE("multiplayer mode through RCNT", code_rcnt_multi, 4, 0,
+         0x2000, 0x2008),
+   CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
+   CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
+   CASE("flags over a branch and an interrupt, ARM",
+         code_flags_arm_irq,   120, 1, 0, 0),
+   CASE("flags over a branch and an interrupt, Thumb",
+         code_flags_thumb_irq, 120, 1, 0, 0)
+};
+
+static int use_drc;
+static int fails;
+
+static void log_cb(enum retro_log_level l, const char *f, ...)
+{
+   (void)l;
+   (void)f;
+}
+
+static bool env(unsigned cmd, void *data)
+{
+   switch (cmd)
+   {
+      case RETRO_ENVIRONMENT_GET_VARIABLE:
+         {
+            struct retro_variable *v = (struct retro_variable*)data;
+            v->value = NULL;
+            if (!strcmp(v->key, "gpsp_bios"))
+               v->value = "builtin";
+            else if (!strcmp(v->key, "gpsp_drc"))
+               v->value = use_drc ? "enabled" : "disabled";
+            return v->value != NULL;
+         }
+      case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+         ((struct retro_log_callback*)data)->log = log_cb;
+         return true;
+      case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+      case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+         *(const char**)data = ".";
+         return true;
+      case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+         return true;
+      default:
+         break;
+   }
+   return false;
+}
+
+/* First pixel of lines 10 and 100 of the last frame */
+static u32 pixels[2];
+
+static void video_cb(const void *d, unsigned w, unsigned h, size_t p)
+{
+   unsigned short a, b;
+   (void)w;
+   if (!d || h <= 100)
+      return;
+   memcpy(&a, (const unsigned char*)d + 10 * p, sizeof(a));
+   memcpy(&b, (const unsigned char*)d + 100 * p, sizeof(b));
+   pixels[0] = a;
+   pixels[1] = b;
+}
+static void audio_cb(int16_t l, int16_t r) { (void)l; (void)r; }
+static size_t audio_batch_cb(const int16_t *d, size_t f) { (void)d; return f; }
+static void poll_cb(void) { }
+static int16_t state_cb(unsigned a, unsigned b, unsigned c, unsigned d)
+{
+   (void)a; (void)b; (void)c; (void)d;
+   return 0;
+}
+
+#ifndef _WIN32
+/* A core that never returns from retro_run() fails the case. */
+static void stuck(int sig)
+{
+   static const char msg[] = "FAIL the core did not return\n";
+   (void)sig;
+   if (write(1, msg, sizeof(msg) - 1) < 0)
+      _exit(2);
+   _exit(1);
+}
+#endif
+
+static void write_rom(const struct cpu_case *t)
+{
+   static unsigned char rom[0x100000];
+   unsigned i, c = 0;
+   FILE *f;
+   memset(rom, 0, sizeof(rom));
+   /* b 0x080000C0 */
+   rom[0] = 0x2E; rom[3] = 0xEA;
+   memcpy(rom + 0xA0, "CPUTEST     ZZZZ", 16);
+   rom[0xB2] = 0x96;
+   for (i = 0xA0; i < 0xBD; i++)
+      c -= rom[i];
+   rom[0xBD] = (unsigned char)(c - 0x19);
+   for (i = 0; i < t->words; i++)
+   {
+      rom[0xC0 + i * 4 + 0] = (unsigned char)(t->code[i]);
+      rom[0xC0 + i * 4 + 1] = (unsigned char)(t->code[i] >> 8);
+      rom[0xC0 + i * 4 + 2] = (unsigned char)(t->code[i] >> 16);
+      rom[0xC0 + i * 4 + 3] = (unsigned char)(t->code[i] >> 24);
+   }
+   f = fopen(ROM_PATH, "wb");
+   if (!f || fwrite(rom, 1, t->rom_size, f) != t->rom_size)
+      exit(2);
+   fclose(f);
+}
+
+static u32 ram_word(unsigned n)
+{
+   const unsigned char *m =
+      (const unsigned char*)retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   m += n * 4;
+   return m[0] | (m[1] << 8) | (m[2] << 16) | ((u32)m[3] << 24);
+}
+
+static void run(const struct cpu_case *t)
+{
+   struct retro_game_info gi;
+   unsigned n;
+   u32 w0, w1;
+   int ok;
+
+   write_rom(t);
+   pixels[0] = pixels[1] = 0;
+   memset(&gi, 0, sizeof(gi));
+   gi.path = ROM_PATH;
+   retro_set_environment(env);
+   retro_set_video_refresh(video_cb);
+   retro_set_audio_sample(audio_cb);
+   retro_set_audio_sample_batch(audio_batch_cb);
+   retro_set_input_poll(poll_cb);
+   retro_set_input_state(state_cb);
+   retro_init();
+   if (!retro_load_game(&gi))
+   {
+      printf("FAIL load\n");
+      exit(2);
+   }
+#ifndef _WIN32
+   signal(SIGALRM, stuck);
+   alarm(120);
+#endif
+   for (n = 0; n < t->frames; n++)
+      retro_run();
+#ifndef _WIN32
+   alarm(0);
+#endif
+   w0 = (t->counts == 2) ? pixels[0] : ram_word(0);
+   w1 = (t->counts == 2) ? pixels[1] : ram_word(1);
+   retro_unload_game();
+   retro_deinit();
+
+   if (t->counts == 1)
+      ok = (w0 == 0 && w1 != 0);
+   else
+      ok = (w0 == t->expect[0] && w1 == t->expect[1]);
+   printf("%s %s (%s): %08x %08x\n", ok ? "ok  " : "FAIL", t->name,
+         use_drc ? "dynarec" : "interpreter", w0, w1);
+   fflush(stdout);
+   if (!ok)
+      fails++;
+}
+
+int main(void)
+{
+   unsigned i;
+   for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+   {
+      use_drc = 0;
+      run(&cases[i]);
+#ifdef HAVE_DYNAREC
+      use_drc = 1;
+      run(&cases[i]);
+#endif
+   }
+   remove(ROM_PATH);
+   printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+   return fails ? 1 : 0;
+}

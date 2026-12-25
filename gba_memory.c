@@ -371,7 +371,6 @@ u32 gamepak_buffer_count;   /* Value between 1 and 32 */
 u32 gamepak_size;           /* Size of the ROM in bytes */
 u32 gamepak_file_blocks;    /* Physical payload size in 32KB blocks */
 bool gamepak_mirror_1m;     /* 1MiB Classic NES/Famicom Mini mirror mode */
-static u8 *gamepak_mini_rom;
 bool gamepak_mini_materialized;
 bool gamepak_header_nonstandard;
 // We allocate in 1MB chunks.
@@ -635,6 +634,7 @@ void function_cc write_eeprom(u32 unused_address, u32 value)
    back to the latched bus value instead of recursing. */
 #define fetch_is_open_bus(a)                                                  \
   ((((a) >> 24) > 0x0F) || (((a) >> 24) == 0x01) ||                           \
+   (((a) >> 24) == 0x04) ||                                                   \
    ((((a) >> 24) == 0x00) && ((a) >= 0x4000)))
 
 #define read_open8()                                                          \
@@ -1273,12 +1273,17 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
   return allow | alhigh;
 }
 
+ /* Tells the renderer which colors changed (see PAL_UPDATED) */
+#define palette_updated(offset)                                               \
+  ((u8*)&reg[PAL_UPDATED])[(offset) >> 6] = 1                                 \
+
 #define write_palette8(address, value)                                        \
 {                                                                             \
   u32 aladdr = address & ~1U;                                                 \
   u16 val16 = (value << 8) | value;                                           \
   address16(palette_ram, aladdr) = eswap16(val16);                            \
   address16(palette_ram_converted, aladdr) = convert_palette(val16);          \
+  palette_updated(aladdr);                                                    \
 }
 
 #define write_palette16(address, value)                                       \
@@ -1287,6 +1292,7 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
   address16(palette_ram, palette_address) = eswap16(value);                   \
   value = convert_palette(value);                                             \
   address16(palette_ram_converted, palette_address) = value;                  \
+  palette_updated(palette_address);                                           \
 }                                                                             \
 
 #define write_palette32(address, value)                                       \
@@ -1299,6 +1305,7 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
   address16(palette_ram_converted, palette_address + 2) = value_high;         \
   value_low = convert_palette(value_low);                                     \
   address16(palette_ram_converted, palette_address) = value_low;              \
+  palette_updated(palette_address);                                           \
 }                                                                             \
 
 
@@ -1497,14 +1504,39 @@ s32 rtc_bit_count;
  * rate, which would rewind the in-game clock every few minutes.
  * frame_counter wraps after ~2.27 years of continuous emulation. */
 static s64 rtc_base_time = 0;
+/* Frames run before the last reset; the clock keeps running across one. */
+static s64 rtc_frame_bias = 0;
 static rtc_time_source_type rtc_time_source = RTC_TIME_SOURCE_DETERMINISTIC;
+static const struct retro_calendar_time_interface *rtc_calendar = NULL;
+/* Seconds east of UTC from the frontend's clock, kept in savestates. */
+static s32 rtc_utc_offset = 0;
+static bool rtc_utc_offset_valid = false;
+/* The frontend's clock at content load. */
+static s32 rtc_start_utc_offset = 0;
+static bool rtc_start_valid = false;
+/* System Clock mode: filled by the frontend once per frame. */
+static struct retro_calendar_time rtc_frame_now;
+static bool rtc_frame_now_valid = false;
+
+/* Past any real zone (UTC-12 .. UTC+14), with margin. */
+#define RTC_MAX_UTC_OFFSET (26 * 3600)
+/* 9999-12-31 23:59:59 UTC. */
+#define RTC_MAX_TIME       ((s64)253402300799LL)
 
 void rtc_set_time_source(rtc_time_source_type source)
 {
   if (source != RTC_TIME_SOURCE_SYSTEM)
     source = RTC_TIME_SOURCE_DETERMINISTIC;
 
+  if (source != rtc_time_source)
+    rtc_frame_now_valid = false;
   rtc_time_source = source;
+}
+
+void rtc_set_calendar(const struct retro_calendar_time_interface *calendar)
+{
+  rtc_calendar        = calendar;
+  rtc_frame_now_valid = false;
 }
 
 /* Cycles per frame at the native rate; same divisor at the 60FPS
@@ -1512,20 +1544,126 @@ void rtc_set_time_source(rtc_time_source_type source)
 #define GBA_CYCLES_PER_FRAME 280896
 #define GBA_FRAME_SECONDS    ((double)GBA_CYCLES_PER_FRAME / (double)GBC_BASE_RATE)
 
-static void rtc_init_base_time(void)
+static s64 rtc_elapsed_seconds(void)
 {
-  time_t t;
-  time(&t);
-  rtc_base_time = (s64)t;
+  return (s64)((double)(rtc_frame_bias + (s64)frame_counter) *
+               GBA_FRAME_SECONDS);
 }
 
-static time_t rtc_current_time(void)
+static void rtc_init_base_time(void)
 {
-  if (rtc_time_source == RTC_TIME_SOURCE_SYSTEM)
-    return time(NULL);
+  struct retro_calendar_time start;
 
-  return (time_t)(rtc_base_time +
-                  (s64)((double)frame_counter * GBA_FRAME_SECONDS));
+  rtc_frame_bias      = 0;
+  rtc_frame_now_valid = false;
+  rtc_start_valid     = rtc_calendar && rtc_calendar->get_start_time &&
+                        rtc_calendar->get_start_time(&start) &&
+                        start.sec >= 0 && start.sec <= RTC_MAX_TIME &&
+                        start.utc_offset >= -RTC_MAX_UTC_OFFSET &&
+                        start.utc_offset <=  RTC_MAX_UTC_OFFSET;
+  if (rtc_start_valid)
+  {
+    rtc_base_time        = start.sec;
+    rtc_start_utc_offset = start.utc_offset;
+  }
+  else
+  {
+    rtc_base_time        = (s64)time(NULL);
+    rtc_start_utc_offset = 0;
+  }
+
+  rtc_utc_offset       = rtc_start_utc_offset;
+  rtc_utc_offset_valid = rtc_start_valid;
+}
+
+/* UTC seconds to a calendar date, without libc's shared buffer. */
+static void rtc_civil_time(s64 t, struct tm *out)
+{
+  s64 days = t / 86400;
+  s64 secs = t % 86400;
+  s64 z, era, doe, yoe, doy, mp, y;
+
+  if (secs < 0)
+  {
+    secs += 86400;
+    days--;
+  }
+
+  z   = days + 719468;
+  era = (z >= 0 ? z : z - 146096) / 146097;
+  doe = z - era * 146097;
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  mp  = (5 * doy + 2) / 153;
+  y   = yoe + era * 400 + (mp >= 10);
+
+  memset(out, 0, sizeof(*out));
+  out->tm_year = (int)(y - 1900);
+  out->tm_mon  = (int)(mp < 10 ? mp + 2 : mp - 10);
+  out->tm_mday = (int)(doy - (153 * mp + 2) / 5 + 1);
+  out->tm_wday = (int)(((days % 7) + 11) % 7);
+  out->tm_hour = (int)(secs / 3600);
+  out->tm_min  = (int)(secs / 60 % 60);
+  out->tm_sec  = (int)(secs % 60);
+}
+
+/* Host zone, for frontends without the calendar interface. */
+static void rtc_host_local_time(s64 t, struct tm *out)
+{
+  time_t    host = (time_t)t;
+  struct tm *tm  = localtime(&host);
+
+  if (tm)
+    *out = *tm;
+  else
+    rtc_civil_time(t, out);
+}
+
+static void rtc_local_time(struct tm *out)
+{
+  s64 t;
+
+  if (rtc_time_source == RTC_TIME_SOURCE_SYSTEM)
+  {
+    if (!rtc_calendar)
+    {
+      rtc_host_local_time((s64)time(NULL), out);
+      return;
+    }
+    /* Invalid while the frontend holds its clock: stay deterministic. */
+    if (rtc_frame_now_valid)
+    {
+      rtc_civil_time(rtc_frame_now.sec + rtc_frame_now.utc_offset, out);
+      return;
+    }
+  }
+
+  t = rtc_base_time + rtc_elapsed_seconds();
+  if (rtc_utc_offset_valid)
+    rtc_civil_time(t + rtc_utc_offset, out);
+  else
+    rtc_host_local_time(t, out);
+}
+
+void rtc_frame_update(void)
+{
+  if (!rtc_enabled || rtc_time_source != RTC_TIME_SOURCE_SYSTEM ||
+      !rtc_calendar || !rtc_calendar->get_current_time)
+    return;
+
+  rtc_frame_now_valid = rtc_calendar->get_current_time(&rtc_frame_now) &&
+                        rtc_frame_now.sec >= 0 &&
+                        rtc_frame_now.sec <= RTC_MAX_TIME &&
+                        rtc_frame_now.utc_offset >= -RTC_MAX_UTC_OFFSET &&
+                        rtc_frame_now.utc_offset <=  RTC_MAX_UTC_OFFSET;
+}
+
+/* Before retro_reset zeroes frame_counter: with the frontend's clock the
+ * RTC keeps running across reset, like a battery-backed one. */
+void rtc_carry_elapsed_time(void)
+{
+  if (rtc_start_valid)
+    rtc_frame_bias += frame_counter;
 }
 
 
@@ -1607,32 +1745,30 @@ static void write_rtc(u8 old, u8 new)
           break;
         case RTC_COMMAND_OUTPUT_TIME_FULL:
           {
-            struct tm *current_time;
-            time_t current_time_flat = rtc_current_time();
-            current_time = localtime(&current_time_flat);
+            struct tm current_time;
+            rtc_local_time(&current_time);
 
             rtc_state = RTC_OUTPUT_DATA;
             rtc_data_bits = 56;
-            rtc_data = ((u64)encode_bcd(current_time->tm_year)) |
-                       ((u64)encode_bcd(current_time->tm_mon+1)<< 8) |
-                       ((u64)encode_bcd(current_time->tm_mday) << 16) |
-                       ((u64)encode_bcd(current_time->tm_wday) << 24) |
-                       ((u64)encode_bcd(current_time->tm_hour) << 32) |
-                       ((u64)encode_bcd(current_time->tm_min)  << 40) |
-                       ((u64)encode_bcd(current_time->tm_sec)  << 48);
+            rtc_data = ((u64)encode_bcd(current_time.tm_year)) |
+                       ((u64)encode_bcd(current_time.tm_mon+1)<< 8) |
+                       ((u64)encode_bcd(current_time.tm_mday) << 16) |
+                       ((u64)encode_bcd(current_time.tm_wday) << 24) |
+                       ((u64)encode_bcd(current_time.tm_hour) << 32) |
+                       ((u64)encode_bcd(current_time.tm_min)  << 40) |
+                       ((u64)encode_bcd(current_time.tm_sec)  << 48);
           }
           break;
         case RTC_COMMAND_OUTPUT_TIME:
           {
-            struct tm *current_time;
-            time_t current_time_flat = rtc_current_time();
-            current_time = localtime(&current_time_flat);
+            struct tm current_time;
+            rtc_local_time(&current_time);
 
             rtc_state = RTC_OUTPUT_DATA;
             rtc_data_bits = 24;
-            rtc_data = (encode_bcd(current_time->tm_hour)) |
-                       (encode_bcd(current_time->tm_min) << 8) |
-                       (encode_bcd(current_time->tm_sec) << 16);
+            rtc_data = (encode_bcd(current_time.tm_hour)) |
+                       (encode_bcd(current_time.tm_min) << 8) |
+                       (encode_bcd(current_time.tm_sec) << 16);
           }
           break;
         };
@@ -1750,8 +1886,13 @@ void function_cc write_gpio(u32 address, u32 value) {
       break;                                                                  \
                                                                               \
     case 0x06:                                                                \
-      /* VRAM */                                                              \
+      /* VRAM. A byte lands on both halves of a BG halfword and is ignored  \
+         in OBJ memory, which starts at 0x14000 in the bitmap modes and at  \
+         0x10000 otherwise. */                                               \
       address &= 0x1FFFF;                                                     \
+      if(type == 8 && address >=                                              \
+         (((read_ioreg(REG_DISPCNT) & 0x07) >= 3) ? 0x14000u : 0x10000u))     \
+        break;                                                                \
       if(address >= 0x18000)                                                  \
         address -= 0x8000;                                                    \
                                                                               \
@@ -2428,15 +2569,40 @@ cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
 
 // Be sure to do this after loading ROMs.
 
-#define map_rom_entry(type, idx, ptr, mirror_blocks) {                        \
-  unsigned mcount;                                                            \
-  for(mcount = 0; mcount < 1024; mcount += (mirror_blocks)) {                 \
-    memory_map_##type[(0x8000000 / (32 * 1024)) + (idx) + mcount] = (ptr);    \
-    memory_map_##type[(0xA000000 / (32 * 1024)) + (idx) + mcount] = (ptr);    \
-  }                                                                           \
-  for(mcount = 0; mcount <  512; mcount += (mirror_blocks)) {                 \
-    memory_map_##type[(0xC000000 / (32 * 1024)) + (idx) + mcount] = (ptr);    \
-  }                                                                           \
+/* Maps a ROM page at its place in each of the three views of the
+   cartridge (wait states 0, 1 and 2). */
+#define map_rom_entry(type, idx, ptr) {                                       \
+  memory_map_##type[(0x8000000 / (32 * 1024)) + (idx)] = (ptr);               \
+  memory_map_##type[(0xA000000 / (32 * 1024)) + (idx)] = (ptr);               \
+  memory_map_##type[(0xC000000 / (32 * 1024)) + (idx)] = (ptr);               \
+}
+
+/* Past the end of the ROM the cartridge bus holds the low address lines, so
+   every halfword reads as its own address halved. That repeats every
+   128 KiB: four read-only pages serve the whole range, lent to the read map
+   in place of ROM pages. Region 0x0D stays unmapped there, since an EEPROM
+   may answer in it. */
+static u8 gamepak_open_bus[4 * 32 * 1024];
+
+static void map_rom_open_bus(u32 rom_blocks)
+{
+  u32 i;
+  if (!gamepak_open_bus[2])
+  {
+    for (i = 0; i < sizeof(gamepak_open_bus); i += 2)
+    {
+      gamepak_open_bus[i]     = (u8)(i >> 1);
+      gamepak_open_bus[i + 1] = (u8)(i >> 9);
+    }
+  }
+  for (i = rom_blocks; i < 1024; i++)
+  {
+    u8 *page = &gamepak_open_bus[(i & 3) * 32 * 1024];
+    memory_map_read[(0x8000000 / (32 * 1024)) + i] = page;
+    memory_map_read[(0xA000000 / (32 * 1024)) + i] = page;
+    if (i < 512)
+      memory_map_read[(0xC000000 / (32 * 1024)) + i] = page;
+  }
 }
 
 #define map_region(type, start, end, mirror_blocks, region)                   \
@@ -2487,7 +2653,7 @@ static u32 evict_gamepak_page(void)
   // We unmap the ROM page if it was mapped, ensure we do not access it
   // without triggering a "page fault"
   if (phyrom >= 0) {
-    map_rom_entry(read, phyrom, NULL, gamepak_size >> 15);
+    map_rom_entry(read, phyrom, NULL);
   }
 
   return ret;
@@ -2499,10 +2665,9 @@ u8 *load_gamepak_page(u32 physical_index)
   if (rom_blocks == 0)
     return &gamepak_buffers[0][0];
 
-  // Mirror accesses that land outside the physical ROM size.
-  // Classic NES/Famicom Mini titles rely on this behavior extensively.
+  // Nothing to load past the end of the ROM: the bus holds the address.
   if (physical_index >= rom_blocks)
-    physical_index %= rom_blocks;
+    return &gamepak_open_bus[(physical_index & 3) * 32 * 1024];
 
   u32 entry = evict_gamepak_page();
   u32 block_idx = entry / 32;
@@ -2524,7 +2689,7 @@ u8 *load_gamepak_page(u32 physical_index)
   }
 
   // Map it to the read handlers now
-  map_rom_entry(read, physical_index, swap_location, rom_blocks);
+  map_rom_entry(read, physical_index, swap_location);
 
   // When mapping page 0, we might need to reflect the GPIO regs.
   if (physical_index == 0)
@@ -2598,6 +2763,8 @@ void init_memory(void)
   memset(io_registers, 0, sizeof(io_registers));
   memset(oam_ram, 0, sizeof(oam_ram));
   memset(palette_ram, 0, sizeof(palette_ram));
+  memset(palette_ram_converted, 0, sizeof(palette_ram_converted));
+  memset(&reg[PAL_UPDATED], 1, 16);
   memset(iwram, 0, sizeof(iwram));
   memset(ewram, 0, sizeof(ewram));
   memset(vram, 0, sizeof(vram));
@@ -2643,11 +2810,6 @@ void memory_term(void)
     free(gamepak_buffers[--gamepak_buffer_count]);
   }
 
-  if (gamepak_mini_rom)
-  {
-    free(gamepak_mini_rom);
-    gamepak_mini_rom = NULL;
-  }
   gamepak_mini_materialized = false;
 }
 
@@ -2662,7 +2824,7 @@ bool memory_check_savestate(const u8 *src)
     "src-addr", "dst-addr", "src-dir", "dst-dir",
     "len", "size", "repeat", "start", "dsc", "irq"
   };
-  int i;
+  int i, j;
   const u8 *memdoc = bson_find_key(src, "memory");
   const u8 *bakdoc = bson_find_key(src, "backup");
   const u8 *dmadoc = bson_find_key(src, "dma");
@@ -2695,8 +2857,8 @@ bool memory_check_savestate(const u8 *src)
     if (!dmastr)
       return false;
 
-    for (i = 0; i < sizeof(dmavars32)/sizeof(dmavars32[0]); i++)
-      if (!bson_contains_key(dmastr, dmavars32[i], BSON_TYPE_INT32))
+    for (j = 0; j < sizeof(dmavars32)/sizeof(dmavars32[0]); j++)
+      if (!bson_contains_key(dmastr, dmavars32[j], BSON_TYPE_INT32))
         return false;
   }
   return true;
@@ -2755,6 +2917,37 @@ bool memory_read_savestate(const u8 *src)
       rtc_base_time = (s64)((u64)base_words[0] | (((u64)base_words[1]) << 32));
   }
 
+  if (rtc_base_time < 0 || rtc_base_time > RTC_MAX_TIME)
+    rtc_base_time = 0;
+
+  /* Absent when the offset was unknown at save time; use the load-time one. */
+  {
+    u32 utc_offset;
+    if (bson_read_int32(bakdoc, "rtc-utc-offset", &utc_offset) &&
+        (s32)utc_offset >= -RTC_MAX_UTC_OFFSET &&
+        (s32)utc_offset <=  RTC_MAX_UTC_OFFSET)
+    {
+      rtc_utc_offset       = (s32)utc_offset;
+      rtc_utc_offset_valid = true;
+    }
+    else
+    {
+      rtc_utc_offset       = rtc_start_utc_offset;
+      rtc_utc_offset_valid = rtc_start_valid;
+    }
+  }
+
+  /* Absent when no reset has carried time yet. */
+  {
+    u32 bias_words[2] = {0, 0};
+    rtc_frame_bias = 0;
+    if (bson_read_int32_array(bakdoc, "rtc-frame-bias", bias_words, 2))
+      rtc_frame_bias = (s64)((u64)bias_words[0] |
+                             (((u64)bias_words[1]) << 32));
+    if (rtc_frame_bias < 0)
+      rtc_frame_bias = 0;
+  }
+
   for (i = 0; i < DMA_CHAN_CNT; i++)
   {
     char tname[2] = {'0' + i, 0};
@@ -2775,9 +2968,7 @@ bool memory_read_savestate(const u8 *src)
 
   rtc_data = rtc_data_array[0] | (((u64)rtc_data_array[1]) << 32);
 
-  // Restoring I/O registers bypasses the normal WAITCNT write handler.
-  // Rebuild timing before the first CPU or DMA access to the cartridge.
-  reload_timing_info();
+  reload_timing_info();   /* The wait states follow REG_WAITCNT */
 
   return true;
 }
@@ -2825,6 +3016,17 @@ unsigned memory_write_savestate(u8 *dst)
                           (u32)(((u64)rtc_base_time) >> 32) };
     bson_write_int32array(dst, "rtc-base-time", base_words, 2);
   }
+  if (rtc_utc_offset_valid)
+  {
+    bson_write_int32(dst, "rtc-utc-offset", (u32)rtc_utc_offset);
+  }
+  if (rtc_frame_bias)
+  {
+    u32 bias_words[2];
+    bias_words[0] = (u32)(u64)rtc_frame_bias;
+    bias_words[1] = (u32)(((u64)rtc_frame_bias) >> 32);
+    bson_write_int32array(dst, "rtc-frame-bias", bias_words, 2);
+  }
   bson_finish_document(dst, wbptr);
 
   bson_start_document(dst, "dma", wbptr);
@@ -2858,11 +3060,6 @@ static s32 load_gamepak_raw(const char *name)
                                        RETRO_VFS_FILE_ACCESS_HINT_NONE);
   if(gamepak_file_large)
   {
-    if (gamepak_mini_rom)
-    {
-      free(gamepak_mini_rom);
-      gamepak_mini_rom = NULL;
-    }
     gamepak_mini_materialized = false;
 
     /* filestream_get_size() returns int64_t and can yield a negative
@@ -2884,51 +3081,39 @@ static s32 load_gamepak_raw(const char *name)
     gamepak_mirror_1m = (raw_size == 0x00100000);
     gamepak_size = gamepak_mirror_1m ? 0x00400000 : raw_size;
 
-    // mGBA/VBA-M style path for 1MiB mirrored mini ROMs:
-    // materialize a dedicated 4MiB ROM image and map it directly.
-    if (gamepak_mirror_1m)
+    // 1MiB mirrored mini ROMs: the image is read once and its pages are
+    // lent to the read map four times over.
+    if (gamepak_mirror_1m && gamepak_buffer_count > 0 &&
+        gamepak_buffer_blocksize >= raw_size)
     {
       u32 map_blocks = gamepak_size >> 15;
       u32 phyn;
-      gamepak_mini_rom = (u8*)malloc(gamepak_size);
-      if (gamepak_mini_rom)
+      u8 *rom = gamepak_buffers[0];
+      u32 read_len = (u32)filestream_read(gamepak_file_large, rom, raw_size);
+      if (read_len < raw_size)
+        memset(rom + read_len, 0xFF, raw_size - read_len);
+
+      map_null(read, 0x8000000, 0xD000000);
+      map_rom_open_bus(map_blocks);
+      for (phyn = 0; phyn < map_blocks; phyn++)
       {
-        u32 read_len = (u32)filestream_read(gamepak_file_large, gamepak_mini_rom, raw_size);
-        if (read_len < raw_size)
-          memset(gamepak_mini_rom + read_len, 0xFF, raw_size - read_len);
-        memcpy(gamepak_mini_rom + 0x100000, gamepak_mini_rom, 0x100000);
-        memcpy(gamepak_mini_rom + 0x200000, gamepak_mini_rom, 0x100000);
-        memcpy(gamepak_mini_rom + 0x300000, gamepak_mini_rom, 0x100000);
-
-        // Keep buffer[0] in sync with ROM start for header-based logic.
-        if (gamepak_buffer_count > 0)
-          memcpy(gamepak_buffers[0], gamepak_mini_rom, gamepak_buffer_blocksize);
-
-        map_null(read, 0x8000000, 0xD000000);
-        for (phyn = 0; phyn < map_blocks; phyn++)
-        {
-          u8 *blkptr = &gamepak_mini_rom[32 * 1024 * phyn];
-          map_rom_entry(read, phyn, blkptr, map_blocks);
-        }
-        update_gpio_romregs();
-
-        gamepak_mirror_1m = false;
-        gamepak_mini_materialized = true;
-        return 0;
+        u8 *blkptr = &rom[32 * 1024 * (phyn % gamepak_file_blocks)];
+        map_rom_entry(read, phyn, blkptr);
       }
+      update_gpio_romregs();
 
-      /* Materialization failed (malloc returned NULL).  Fall back to the
-       * chunked path, but undo the gamepak_size = 4MiB lie: the chunked
-       * loader keys mapping off gamepak_file_blocks (= 32 for a 1 MiB
-       * file) and rom_blocks (= gamepak_size >> 15).  Leaving
-       * gamepak_size at 4 MiB tells map_rom_entry to map 128 pages even
-       * though we only have 32, producing wrong addresses for the
-       * mirrored upper 3 MiB.  Reset to the on-disk size and disable the
-       * mirror flag; the game will see only the first 1 MiB, but at
-       * least the mapping is consistent and the core does not crash. */
+      gamepak_mirror_1m = false;
+      gamepak_mini_materialized = true;
+      return 0;
+    }
+
+    if (gamepak_mirror_1m)
+    {
+      /* No buffer to hold the image: the chunked loader keys its mapping
+       * off the on-disk size, so drop the 4MiB view and the mirror flag.
+       * The game sees only the first 1MiB, but the mapping is consistent. */
       gamepak_size = raw_size;
       gamepak_mirror_1m = false;
-      filestream_seek(gamepak_file_large, 0, SEEK_SET);
     }
 
     // Load stuff in 1MB chunks
@@ -2950,6 +3135,7 @@ static s32 load_gamepak_raw(const char *name)
 
     // Unmap the ROM space since we will re-map it now
     map_null(read, 0x8000000, 0xD000000);
+    map_rom_open_bus(rom_blocks);
 
     // Proceed to read the whole ROM or as much as possible.
     for (i = 0; i < ldblks; i++)
@@ -2967,7 +3153,7 @@ static s32 load_gamepak_raw(const char *name)
         u32 entry = evict_gamepak_page();
         gamepak_blk_queue[entry].phy_rom = phyn;
         // Map it to the read handlers now
-        map_rom_entry(read, phyn, blkptr, rom_blocks);
+        map_rom_entry(read, phyn, blkptr);
       }
     } 
 
@@ -3261,11 +3447,12 @@ u32 load_gamepak(const struct retro_game_info* info, const char *name,
       rumble_enabled = (force_rumble == FEAT_ENABLE);
 
    /* Capture the RTC baseline once per content load (and only here -
-    * not in init_memory/reset_gba, so a retro_reset does not change the
-    * baseline; the in-game clock instead snaps back to the load-time
-    * point since frame_counter is reset to 0).  This makes the entire
-    * RTC stream a deterministic function of frame_counter and
-    * rtc_base_time, both of which are persisted in the savestate. */
+    * not in init_memory/reset_gba, so a retro_reset does not re-read the
+    * baseline; without the frontend's clock the in-game clock instead
+    * snaps back to the load-time point since frame_counter is reset to
+    * 0).  This makes the entire RTC stream a deterministic function of
+    * frame_counter and rtc_base_time, both of which are persisted in the
+    * savestate. */
    rtc_init_base_time();
 
    return 0;

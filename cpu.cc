@@ -238,12 +238,12 @@ static const u8 gba_header_logo[156] = {
   u32 offset = opcode & 0x07FF                                                \
 
 
+/* (The PC reads as the instruction's address + 12 here: see
+   arm_data_proc_reg) */
 #define get_shift_register(dest)                                              \
   u32 shift = reg[(opcode >> 8) & 0x0F] & 0xFF;                               \
   using_register(arm, ((opcode >> 8) & 0x0F), op_shift);                      \
-  dest = reg[rm];                                                             \
-  if(rm == 15)                                                                \
-    dest += 4                                                                 \
+  dest = reg[rm]                                                              \
 
 
 #define calculate_z_flag(dest)                                                \
@@ -342,11 +342,11 @@ static const u8 gba_header_logo[156] = {
       break;                                                                  \
     }                                                                         \
                                                                               \
-    /* ROR reg */                                                             \
+    /* ROR reg (the count is a byte: it rotates by count % 32) */            \
     case 0x7:                                                                 \
     {                                                                         \
       get_shift_register(reg_sh);                                             \
-      ror(reg_sh, reg_sh, shift);                                             \
+      ror(reg_sh, reg_sh, shift & 0x1F);                                      \
       break;                                                                  \
     }                                                                         \
   }                                                                           \
@@ -497,8 +497,9 @@ static const u8 gba_header_logo[156] = {
       get_shift_register(reg_sh);                                             \
       if(shift != 0)                                                          \
       {                                                                       \
-        c_flag = (reg_sh >> (shift - 1)) & 0x01;                              \
-        ror(reg_sh, reg_sh, shift);                                           \
+        /* By 32, 64...: same value, carry is bit 31 */                       \
+        c_flag = (reg_sh >> ((shift - 1) & 0x1F)) & 0x01;                     \
+        ror(reg_sh, reg_sh, shift & 0x1F);                                    \
       }                                                                       \
       break;                                                                  \
     }                                                                         \
@@ -642,13 +643,26 @@ static const u8 gba_header_logo[156] = {
     arm_spsr_restore()                                                        \
   }                                                                           \
 
+/* Shifted by a register, the instruction reads the PC (as Rn or Rm) as its
+   address + 12 rather than + 8: the PC goes 4 further until the result is
+   computed (arm_data_proc_pc_done). */
 #define arm_data_proc_flags_reg()                                             \
   arm_decode_data_proc_reg(opcode);                                           \
+  if(opcode & 0x10)                                                           \
+    arm_pc_offset(4);                                                         \
   calculate_reg_sh_flags()                                                    \
 
 #define arm_data_proc_reg()                                                   \
   arm_decode_data_proc_reg(opcode);                                           \
+  if(opcode & 0x10)                                                           \
+    arm_pc_offset(4);                                                         \
   calculate_reg_sh()                                                          \
+
+#define arm_data_proc_pc_done_reg()                                           \
+  arm_pc_offset((opcode & 0x10) ? -8 : -4)                                    \
+
+#define arm_data_proc_pc_done_imm()                                           \
+  arm_pc_offset(-4)                                                           \
 
 #define arm_data_proc_flags_imm()                                             \
   arm_decode_data_proc_imm(opcode)                                            \
@@ -664,7 +678,7 @@ static const u8 gba_header_logo[156] = {
   arm_pc_offset(8);                                                           \
   arm_data_proc_##type();                                                     \
   dest = expr;                                                                \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
   reg[rd] = dest;                                                             \
 }                                                                             \
 
@@ -679,7 +693,7 @@ static const u8 gba_header_logo[156] = {
   arm_data_proc_flags_##type();                                               \
   u32 dest = expr;                                                            \
   calculate_flags_logic(dest);                                                \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
   reg[rd] = dest;                                                             \
   arm_spsr_restore_check();                                                   \
 }                                                                             \
@@ -695,7 +709,7 @@ static const u8 gba_header_logo[156] = {
   dest += _sc;                                                                \
   c_flag |= (dest < _sc);                                                     \
   calculate_flags_add(dest, _sa, _sb);                                        \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
   reg[rd] = dest;                                                             \
   arm_spsr_restore_check();                                                   \
 }
@@ -708,7 +722,7 @@ static const u8 gba_header_logo[156] = {
   flags_vars(src_a, src_b);                                                   \
   dest = _sa + (~(_sb)) + _sc;                                                \
   calculate_flags_sub(dest, _sa, _sb, _sc);                                   \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
   reg[rd] = dest;                                                             \
   arm_spsr_restore_check();                                                   \
 }                                                                             \
@@ -719,7 +733,8 @@ static const u8 gba_header_logo[156] = {
   arm_data_proc_flags_##type();                                               \
   u32 dest = expr;                                                            \
   calculate_flags_logic(dest);                                                \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
+  arm_spsr_restore_check();  /* TSTP, CMPP...: see cpu_threaded.c */         \
 }                                                                             \
 
 #define arm_data_proc_test_add(src_a, src_b, type)                            \
@@ -730,7 +745,8 @@ static const u8 gba_header_logo[156] = {
   dest = _sa + _sb;                                                           \
   c_flag = (dest < _sb);                                                      \
   calculate_flags_add(dest, _sa, _sb);                                        \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
+  arm_spsr_restore_check();  /* TSTP, CMPP...: see cpu_threaded.c */         \
 }                                                                             \
 
 #define arm_data_proc_test_sub(src_a, src_b, type)                            \
@@ -740,7 +756,8 @@ static const u8 gba_header_logo[156] = {
   flags_vars(src_a, src_b);                                                   \
   dest = _sa - _sb;                                                           \
   calculate_flags_sub(dest, _sa, _sb, 1);                                     \
-  arm_pc_offset(-4);                                                          \
+  arm_data_proc_pc_done_##type();                                             \
+  arm_spsr_restore_check();  /* TSTP, CMPP...: see cpu_threaded.c */         \
 }                                                                             \
 
 #define arm_multiply_flags_yes(_dest)                                         \
@@ -872,17 +889,12 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
      !(map = memory_map_read[_address >> 15])        /* Unmapped memory */    \
   )                                                                           \
   {                                                                           \
-    if (_io_handler)                                                          \
-    {                                                                         \
-      /* The interpreter has already advanced PC for this instruction.        \
-       * read_open* expects the current instruction PC, like dynarec stubs. */ \
-      u32 _saved_pc = reg[REG_PC];                                            \
-      reg[REG_PC] -= (reg[REG_CPSR] & 0x20) ? 2 : 4;                         \
-      dest = (type)(readfn)(_address);                                        \
-      reg[REG_PC] = _saved_pc;                                                \
-    }                                                                         \
-    else                                                                      \
-      dest = (type)(readfn)(_address);                                        \
+    /* The interpreter has already advanced PC for this instruction.          \
+     * read_open* expects the current instruction PC, like dynarec stubs. */  \
+    u32 _saved_pc = reg[REG_PC];                                              \
+    reg[REG_PC] -= (reg[REG_CPSR] & 0x20) ? 2 : 4;                            \
+    dest = (type)(readfn)(_address);                                          \
+    reg[REG_PC] = _saved_pc;                                                  \
   }                                                                           \
   else                                                                        \
   {                                                                           \
@@ -907,7 +919,8 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
 #define load_aligned32(address, dest)                                         \
 {                                                                             \
   u32 _address = address;                                                     \
-  u8 *map = memory_map_read[_address >> 15];                                  \
+  /* (The map only covers 0x00000000-0x0FFFFFFF) */                           \
+  u8 *map = (_address < 0x10000000) ? memory_map_read[_address >> 15] : NULL; \
   bool _io_handler = ((_address >> 24) == 0x04) &&                            \
                      io_read_requires_handler(_address);                       \
   if(_address < 0x10000000)                                                   \
@@ -917,21 +930,18 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
     cycles_remaining -= ws_cyc_seq[region][1];                                \
     STATS_MEMORY_ACCESS(read, u32, region);                                   \
   }                                                                           \
-  if(_address < 0x10000000 && map && !_io_handler)                            \
+  if(_address < 0x10000000 && map && !_io_handler &&                          \
+     !(((_address >> 24) == 0) && (reg[REG_PC] >= 0x4000)))  /* BIOS read */  \
   {                                                                           \
     dest = readaddress32(map, _address & 0x7FFF);                             \
   }                                                                           \
   else                                                                        \
   {                                                                           \
-    if (_io_handler)                                                          \
-    {                                                                         \
-      u32 _saved_pc = reg[REG_PC];                                            \
-      reg[REG_PC] -= (reg[REG_CPSR] & 0x20) ? 2 : 4;                         \
-      dest = read_memory32(_address);                                         \
-      reg[REG_PC] = _saved_pc;                                                \
-    }                                                                         \
-    else                                                                      \
-      dest = read_memory32(_address);                                         \
+    /* read_open* expects the current instruction PC, see fast_read_memory */ \
+    u32 _saved_pc = reg[REG_PC];                                              \
+    reg[REG_PC] -= (reg[REG_CPSR] & 0x20) ? 2 : 4;                            \
+    dest = read_memory32(_address);                                           \
+    reg[REG_PC] = _saved_pc;                                                  \
   }                                                                           \
 }                                                                             \
 
@@ -951,8 +961,9 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
 #define load_memory_u8(address, dest)                                         \
   fast_read_memory(8, u8, address, dest, read_memory8)                        \
 
+/* (u32: an odd address reads the halfword rotated, ROR 8, see read_memory16) */
 #define load_memory_u16(address, dest)                                        \
-  fast_read_memory(16, u16, address, dest, read_memory16)                     \
+  fast_read_memory(16, u32, address, dest, read_memory16)                     \
 
 #define load_memory_u32(address, dest)                                        \
   fast_read_memory(32, u32, address, dest, read_memory32)                     \
@@ -1030,7 +1041,7 @@ inline cpu_alert_type exec_arm_block_mem(u32 rn, u32 reglist, s32 &cycles_remain
   // However for LDM {PC} we restore CPSR from SPSR.
   // TODO: implement CPSR restore, only USER mode is now implemented.
   u32 old_cpsr = reg[REG_CPSR];
-  if (sbit && (mode == AccStore || rn != REG_PC))
+  if (sbit && (mode == AccStore || !(reglist & 0x8000)))
     set_cpu_mode(MODE_USER);
 
   // If base is in the reglist and writeback is enabled, the value of the
@@ -1052,7 +1063,8 @@ inline cpu_alert_type exec_arm_block_mem(u32 rn, u32 reglist, s32 &cycles_remain
       if (mode == AccLoad) {
         load_aligned32(address, reg[i]);
       } else {
-        store_aligned32(address, (i == REG_PC) ? reg[REG_PC] + 4 : reg[i]);
+        // (PC was advanced above: a stored PC is the STM's address + 12)
+        store_aligned32(address, (i == REG_PC) ? reg[REG_PC] + 8 : reg[i]);
       }
       address += 4;
     }
@@ -1061,10 +1073,46 @@ inline cpu_alert_type exec_arm_block_mem(u32 rn, u32 reglist, s32 &cycles_remain
   if (writeback && !writeback_first)
     reg[rn] = endaddr;
 
-  if (sbit && (mode == AccStore || rn != REG_PC))
+  if (sbit && (mode == AccStore || !(reglist & 0x8000)))
     set_cpu_mode(cpu_modes[old_cpsr & 0xF]);
 
   return cpu_alert;
+}
+
+/* (see cpu.h) The memory accesses' alerts (an IRQ, SMC) are not acted on:
+   these instructions are only found in exception handlers. */
+#define arm_block_user_case(bits, acc, wb, am)                                \
+  case bits:                                                                  \
+    exec_arm_block_mem<acc, wb, true, am>(rn, reglist, block_user_cycles);    \
+    break                                                                     \
+
+void function_cc execute_arm_block_user(u32 opcode, u32 pc)
+{
+  const u32 rn = (opcode >> 16) & 0x0F;
+  const u32 reglist = opcode & 0xFFFF;
+  s32 block_user_cycles = 0;
+
+  reg[REG_PC] = pc;
+  /* P U W L, from bits 24, 23, 21 and 20 */
+  switch((opcode >> 20) & 0x1B)
+  {
+    arm_block_user_case(0x00, AccStore, false, AddrPostDec);
+    arm_block_user_case(0x01, AccLoad,  false, AddrPostDec);
+    arm_block_user_case(0x02, AccStore, true,  AddrPostDec);
+    arm_block_user_case(0x03, AccLoad,  true,  AddrPostDec);
+    arm_block_user_case(0x08, AccStore, false, AddrPostInc);
+    arm_block_user_case(0x09, AccLoad,  false, AddrPostInc);
+    arm_block_user_case(0x0A, AccStore, true,  AddrPostInc);
+    arm_block_user_case(0x0B, AccLoad,  true,  AddrPostInc);
+    arm_block_user_case(0x10, AccStore, false, AddrPreDec);
+    arm_block_user_case(0x11, AccLoad,  false, AddrPreDec);
+    arm_block_user_case(0x12, AccStore, true,  AddrPreDec);
+    arm_block_user_case(0x13, AccLoad,  true,  AddrPreDec);
+    arm_block_user_case(0x18, AccStore, false, AddrPreInc);
+    arm_block_user_case(0x19, AccLoad,  false, AddrPreInc);
+    arm_block_user_case(0x1A, AccStore, true,  AddrPreInc);
+    arm_block_user_case(0x1B, AccLoad,  true,  AddrPreInc);
+  }
 }
 
 template<AccMode mode, AddrMode addr_mode>
@@ -1128,10 +1176,10 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
 {                                                                             \
   arm_decode_swap();                                                          \
   u32 temp;                                                                   \
+  arm_pc_offset(4);                                                           \
   load_memory_##type(reg[rn], temp);                                          \
   store_memory_##type(reg[rn], reg[rm]);                                      \
   reg[rd] = temp;                                                             \
-  arm_pc_offset(4);                                                           \
 }                                                                             \
 
 // Types: add_sub, add_sub_imm, alu_op, imm
@@ -1188,7 +1236,7 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
 // Affects N/Z/C flags
 
 #define thumb_shift_lsl_reg()                                                 \
-  u32 shift = reg[rs];                                                        \
+  u32 shift = reg[rs] & 0xFF;   /* (only the bottom byte counts) */           \
   u32 dest = reg[rd];                                                         \
   if(shift != 0)                                                              \
   {                                                                           \
@@ -1208,7 +1256,7 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
   }                                                                           \
 
 #define thumb_shift_lsr_reg()                                                 \
-  u32 shift = reg[rs];                                                        \
+  u32 shift = reg[rs] & 0xFF;   /* (only the bottom byte counts) */           \
   u32 dest = reg[rd];                                                         \
   if(shift != 0)                                                              \
   {                                                                           \
@@ -1228,7 +1276,7 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
   }                                                                           \
 
 #define thumb_shift_asr_reg()                                                 \
-  u32 shift = reg[rs];                                                        \
+  u32 shift = reg[rs] & 0xFF;   /* (only the bottom byte counts) */           \
   u32 dest = reg[rd];                                                         \
   if(shift != 0)                                                              \
   {                                                                           \
@@ -1245,12 +1293,13 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
   }                                                                           \
 
 #define thumb_shift_ror_reg()                                                 \
-  u32 shift = reg[rs];                                                        \
+  u32 shift = reg[rs] & 0xFF;   /* (only the bottom byte counts) */           \
   u32 dest = reg[rd];                                                         \
   if(shift != 0)                                                              \
   {                                                                           \
-    c_flag = (dest >> (shift - 1)) & 0x01;                                    \
-    ror(dest, dest, shift);                                                   \
+    /* By 32, 64...: same value, carry is bit 31 */                           \
+    c_flag = (dest >> ((shift - 1) & 0x1F)) & 0x01;                           \
+    ror(dest, dest, shift & 0x1F);                                            \
   }                                                                           \
 
 #define thumb_shift_lsl_imm()                                                 \
@@ -1378,14 +1427,16 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
   {                                                                           \
     thumb_pc_offset(2);                                                       \
   }                                                                           \
-  cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][0];                      \
+  cycles_remaining -= ws_cyc_nseq[(reg[REG_PC] >> 24) & 0xF][0];              \
 }                                                                             \
 
 // When a mode change occurs from non-FIQ to non-FIQ retire the current
 // reg[13] and reg[14] into reg_mode[cpu_mode][5] and reg_mode[cpu_mode][6]
 // respectively and load into reg[13] and reg[14] reg_mode[new_mode][5] and
 // reg_mode[new_mode][6]. When swapping to/from FIQ retire/load reg[8]
-// through reg[14] to/from reg_mode[MODE_FIQ][0] through reg_mode[MODE_FIQ][6].
+// through reg[14] to/from reg_mode[MODE_FIQ][0] through reg_mode[MODE_FIQ][6],
+// and load/retire the reg[8] through reg[12] the other modes share from/to
+// reg_mode[MODE_USER][0] through reg_mode[MODE_USER][4].
 
 const u32 cpu_modes[16] =
 {
@@ -1403,28 +1454,42 @@ u32 instruction_count = 0;
 void set_cpu_mode(cpu_mode_type new_mode)
 {
   cpu_mode_type cpu_mode = reg[CPU_MODE];
+  u32 i;
 
   if(cpu_mode == new_mode)
      return;
 
-  if(new_mode == MODE_FIQ)
+  /* r8-r12 have two banks: FIQ's, and the one every other mode shares
+     (kept in the user/system slots); r13-r14 have one per mode. Retire
+     the current mode's registers, then load the new mode's. */
+  if(cpu_mode == MODE_FIQ)
   {
-     for (u32 i = 8; i < 15; i++)
-        REG_MODE(cpu_mode)[i - 8] = reg[i];
+     for (i = 8; i < 15; i++)
+        REG_MODE(MODE_FIQ)[i - 8] = reg[i];
   }
   else
   {
+     if(new_mode == MODE_FIQ)
+     {
+        for (i = 8; i < 13; i++)
+           REG_MODE(MODE_USER)[i - 8] = reg[i];
+     }
      REG_MODE(cpu_mode)[5] = reg[REG_SP];
      REG_MODE(cpu_mode)[6] = reg[REG_LR];
   }
 
-  if(cpu_mode == MODE_FIQ)
+  if(new_mode == MODE_FIQ)
   {
-     for (u32 i = 8; i < 15; i++)
-        reg[i] = REG_MODE(new_mode)[i - 8];
+     for (i = 8; i < 15; i++)
+        reg[i] = REG_MODE(MODE_FIQ)[i - 8];
   }
   else
   {
+     if(cpu_mode == MODE_FIQ)
+     {
+        for (i = 8; i < 13; i++)
+           reg[i] = REG_MODE(MODE_USER)[i - 8];
+     }
      reg[REG_SP] = REG_MODE(new_mode)[5];
      reg[REG_LR] = REG_MODE(new_mode)[6];
   }
@@ -2129,7 +2194,7 @@ arm_loop:
                    {
                       reg[REG_PC] = src;
                    }
-                   cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][1];
+                   cycles_remaining -= ws_cyc_nseq[(reg[REG_PC] >> 24) & 0xF][1];
                 }
                 else
                 {
@@ -3048,7 +3113,7 @@ arm_loop:
                 /* B offset */
                 arm_decode_branch();
                 reg[REG_PC] += offset + 8;
-                cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][1];
+                cycles_remaining -= ws_cyc_nseq[(reg[REG_PC] >> 24) & 0xF][1];
                 break;
              }
 
@@ -3058,7 +3123,7 @@ arm_loop:
                 arm_decode_branch();
                 reg[REG_LR] = reg[REG_PC] + 4;
                 reg[REG_PC] += offset + 8;
-                cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][1];
+                cycles_remaining -= ws_cyc_nseq[(reg[REG_PC] >> 24) & 0xF][1];
                 break;
              }
 
@@ -3538,7 +3603,7 @@ thumb_loop:
                 thumb_decode_branch();
                 s32 br_offset = ((s32)(offset << 21) >> 20) + 4;
                 reg[REG_PC] += br_offset;
-                cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][0];
+                cycles_remaining -= ws_cyc_nseq[(reg[REG_PC] >> 24) & 0xF][0];
                 break;
              }
 
@@ -3559,7 +3624,7 @@ thumb_loop:
                 u32 newpc = reg[REG_LR] + (offset * 2);
                 reg[REG_LR] = newlr;
                 reg[REG_PC] = newpc;
-                cycles_remaining -= ws_cyc_nseq[newpc >> 24][0];
+                cycles_remaining -= ws_cyc_nseq[(newpc >> 24) & 0xF][0];
                 break;
              }
        }
@@ -3582,8 +3647,18 @@ thumb_loop:
     continue;
 
     alert:
-      /* CPU stopped or switch to IRQ handler */
+      /* A store enabled a pending interrupt, or stopped the CPU (or asked
+       * for its next event to be recomputed) */
       collapse_flags();
+      if (cpu_alert & CPU_ALERT_IRQ)
+         check_and_raise_interrupts();
+      if (cpu_alert & CPU_ALERT_HALT)
+      {
+         update_ret = update_gba(cycles_remaining);
+         if (completed_frame(update_ret))
+            return update_ret;
+         cycles_remaining = cycles_to_run(update_ret);
+      }
   }
 }
 

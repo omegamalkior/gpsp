@@ -23,7 +23,6 @@
 direct_sound_struct direct_sound_channel[2];
 gbc_sound_struct gbc_sound_channel[4];
 
-float audio_samples_accumulator = 0.0f;
 u32 sound_frequency = GBA_SOUND_FREQUENCY;
 u32 sound_freq_bits = 16;
 
@@ -37,7 +36,10 @@ u32 sound_on;
 static s32 sound_buffer[BUFFER_SIZE];
 static u32 sound_buffer_base;
 
-static fixed16_16 gbc_sound_tick_step;
+/* The PSG frame sequencer (length, envelope, sweep) runs at 256 Hz: each
+ * output sample moves it 256 / sound_frequency of a tick, in 16.16. It
+ * follows the output rate (at 32768 Hz a fixed 256 ran it at half speed). */
+#define gbc_sound_tick_step ((fixed16_16)(1u << (24 - sound_freq_bits)))
 
 /* Queue 4 samples to the top of the DS FIFO, wrap around circularly */
 
@@ -370,7 +372,10 @@ u32 gbc_sound_master_volume;
    ((s32)(noise_table7[fp16_16_to_u32(sample_index) >> 5] <<                  \
    (fp16_16_to_u32(sample_index) & 0x1F)) >> 31) ^ 0x07                       \
 
+/* The index stays inside the table: it may come from the other (longer)
+ * noise mode, or step past more than a whole table at high frequencies. */
 #define gbc_sound_render_noise(type, noise_type, envelope_op, sweep_op)       \
+  sample_index %= u32_to_fp16_16(gbc_noise_wrap_##noise_type);                \
   for(i = 0; i < buffer_ticks; i++)                                           \
   {                                                                           \
     get_noise_sample_##noise_type();                                          \
@@ -378,7 +383,7 @@ u32 gbc_sound_master_volume;
                                                                               \
     sample_index += frequency_step;                                           \
                                                                               \
-    if(sample_index >= u32_to_fp16_16(gbc_noise_wrap_##noise_type))           \
+    while(sample_index >= u32_to_fp16_16(gbc_noise_wrap_##noise_type))        \
       sample_index -= u32_to_fp16_16(gbc_noise_wrap_##noise_type);            \
                                                                               \
     buffer_index = (buffer_index + 2) % BUFFER_SIZE;                          \
@@ -601,36 +606,12 @@ void reset_sound(void)
 
 void init_sound()
 {
-  /* 256 / sound_frequency in 16.16 == 256 (sound_frequency == 2^16). */
-  gbc_sound_tick_step = (fixed16_16)256u;
-
   init_noise_table(noise_table15, 32767, 14);
   init_noise_table(noise_table7, 127, 6);
 
   reset_sound();
 }
 
-
-static bool sound_check_pending(const u8 *src, const u8 *snddoc)
-{
-  const u8 *p = bson_find_key(src, "mix-v1");
-  const u8 *end = src + GBA_STATE_MEM_SIZE;
-  u32 size, count, base, index;
-  if (!p)
-    return true;  // Legacy state: start with silence and zero phase.
-  if (!bson_contains_key(src, "mix-v1", BSON_TYPE_BIN) || p > end - 13)
-    return false;
-  size = bson_read_u32(p);
-  if (size < 8 || (size & 3) || size > (u32)(end - p - 5) || p[4] != 0)
-    return false;
-  count = (size - 8) / 4;
-  if (!bson_read_int32(snddoc, "buf-base", &base) ||
-      !bson_read_int32(snddoc, "gbc-buf-idx", &index) ||
-      count >= BUFFER_SIZE || count < ((index - base) & BUFFER_SIZE_MASK))
-    return false;
-  // Only non-negative IEEE-754 fractions in [0,1).
-  return bson_read_u32(p + 9) < 0x3f800000u;
-}
 
 bool sound_check_savestate(const u8 *src)
 {
@@ -650,6 +631,7 @@ bool sound_check_savestate(const u8 *src)
   };
 
   int i, j;
+  const u8 *ring;
   const u8 *snddoc = bson_find_key(src, "sound");
   if (!snddoc)
     return false;
@@ -660,6 +642,28 @@ bool sound_check_savestate(const u8 *src)
   if (!bson_contains_key(snddoc, "wav-samples", BSON_TYPE_BIN))
     return false;
 
+  /* Optional */
+  ring = bson_find_key(snddoc, "ring-buf");
+  if (ring && (!bson_contains_key(snddoc, "ring-buf", BSON_TYPE_BIN) ||
+               (bson_read_u32(ring) & 3) ||
+               bson_read_u32(ring) > sizeof(sound_buffer)))
+    return false;
+  if (bson_find_key(snddoc, "rate") &&
+      !bson_contains_key(snddoc, "rate", BSON_TYPE_INT32))
+    return false;
+  {
+    /* Legacy 30c2ded states stored pending mixer samples in root "mix-v1" */
+    const u8 *mixv1 = bson_find_key(src, "mix-v1");
+    if (mixv1)
+    {
+      u32 msize = bson_read_u32(mixv1);
+      if (!bson_contains_key(src, "mix-v1", BSON_TYPE_BIN) ||
+          msize < 8 || (msize & 3) ||
+          (msize - 8) > sizeof(sound_buffer) || mixv1[4] != 0 ||
+          bson_read_u32(mixv1 + 9) >= 0x3f800000u)
+        return false;
+    }
+  }
 
   for (i = 0; i < 2; i++)
   {
@@ -688,73 +692,20 @@ bool sound_check_savestate(const u8 *src)
         return false;
   }
 
-  return sound_check_pending(src, snddoc);
+  return true;
 }
 
-
-// At a frame boundary the mixer normally holds back 512 interleaved
-// samples, plus any direct sound that has already been generated ahead.
-// Store only that span, in playback order. Old readers skip this BSON field.
-unsigned sound_write_pending(u8 *dst, unsigned capacity)
-{
-  u8 *p = dst;
-  u32 phase, i;
-  u32 count = (gbc_sound_buffer_index - sound_buffer_base) & BUFFER_SIZE_MASK;
-  const unsigned overhead = 1 + sizeof("mix-v1") + 5 + 8;
-
-  if (capacity < overhead)
-    return 0;
-  const unsigned limit = (capacity - overhead) / 4;
-  for (i = 0; i < 2; ++i) {
-    u32 end = (direct_sound_channel[i].buffer_index - sound_buffer_base) & BUFFER_SIZE_MASK;
-    // A stopped channel can lag the consumer and wrap to a large offset.
-    if (end > count && end <= limit)
-      count = end;
-  }
-  if (count > limit)
-    return 0;
-
-  memcpy(&phase, &audio_samples_accumulator, sizeof(phase));
-  *p++ = BSON_TYPE_BIN;
-  bson_write_cstring(p, "mix-v1");
-  bson_write_u32(p, 8 + 4 * count);
-  *p++ = 0;
-  bson_write_u32(p, sound_frequency);
-  bson_write_u32(p, phase);
-  for (i = 0; i < count; ++i)
-    bson_write_u32(p, (u32)sound_buffer[(sound_buffer_base + i) & BUFFER_SIZE_MASK]);
-  return (unsigned)(p - dst);
-}
-
-static void sound_read_pending(const u8 *src)
-{
-  const u8 *p = bson_find_key(src, "mix-v1");
-  u32 phase, count, i;
-  // Timer and PSG steps depend on the frontend's active sample rate.
-  // Legacy states have no rate tag. Recompute those steps as well, but
-  // preserve their existing silent queue and channel positions.
-  if (!p || bson_read_u32(p + 5) != sound_frequency)
-    sound_frequency_changed();
-  if (!p)
-    return;
-  count = (bson_read_u32(p) - 8) / 4;
-  if (bson_read_u32(p + 5) != sound_frequency) {
-    sound_flush_ring();
-    return;
-  }
-  phase = bson_read_u32(p + 9);
-  memcpy(&audio_samples_accumulator, &phase, sizeof(phase));
-  p += 13;
-  for (i = 0; i < count; ++i, p += 4)
-    sound_buffer[(sound_buffer_base + i) & BUFFER_SIZE_MASK] = (s32)bson_read_u32(p);
-}
 
 bool sound_read_savestate(const u8 *src)
 {
   int i;
+  u32 acc_bits, saved_rate = 0;
+  bool has_rate;
+  const u8 *ring, *mixv1;
   const u8 *snddoc = bson_find_key(src, "sound");
 
-  // Never mix samples from the abandoned timeline into a restored state.
+  /* The mixers add into the ring, so all that a state does not carry (all
+   * of it, for states without "ring-buf") has to be silence. */
   audio_samples_accumulator = 0.0f;
   memset(sound_buffer, 0, sizeof(sound_buffer));
 
@@ -770,6 +721,9 @@ bool sound_read_savestate(const u8 *src)
     bson_read_bytes(snddoc, "wav-samples", wave_samples, sizeof(wave_samples))))
     return false;
 
+  sound_buffer_base      &= BUFFER_SIZE_MASK;
+  gbc_sound_buffer_index &= BUFFER_SIZE_MASK - 1;
+
   for (i = 0; i < 2; i++)
   {
     direct_sound_struct *ds = &direct_sound_channel[i];
@@ -784,6 +738,9 @@ bool sound_read_savestate(const u8 *src)
       bson_read_bytes(sndchan, "fifo-bytes", ds->fifo, sizeof(ds->fifo)) &&
       bson_read_int32(sndchan, "buf-idx", &ds->buffer_index)))
       return false;
+    ds->fifo_base    &= 31;
+    ds->fifo_top     &= 31;
+    ds->buffer_index &= BUFFER_SIZE_MASK - 1;
   }
 
   for (i = 0; i < 4; i++)
@@ -823,13 +780,107 @@ bool sound_read_savestate(const u8 *src)
       return false;
   }
 
-  sound_read_pending(src);
+  /* Restore pending samples and fractional phase only when the state's sample
+   * rate matches the active frontend sample rate; otherwise recompute all
+   * rate-derived timer and PSG steps and realign the ring to silence. */
+  has_rate = bson_read_int32(snddoc, "rate", &saved_rate);
+  ring     = bson_find_key(snddoc, "ring-buf");
+  mixv1    = bson_find_key(src, "mix-v1");
+  if (has_rate)
+  {
+    if (saved_rate == sound_frequency)
+    {
+      if (bson_read_int32(snddoc, "audio-acc", &acc_bits))
+      {
+        float acc;
+        memcpy(&acc, &acc_bits, sizeof(acc));
+        if (acc >= 0.0f && acc < 1.0f)
+          audio_samples_accumulator = acc;
+      }
+      if (ring)
+      {
+        u32 idx, count = bson_read_u32(ring) / 4;
+        ring += 5;
+        for (idx = 0; idx < count; idx++, ring += 4)
+          sound_buffer[(sound_buffer_base + idx) & BUFFER_SIZE_MASK] =
+            (s32)bson_read_u32(ring);
+      }
+    }
+    else
+    {
+      sound_frequency_changed();
+      sound_flush_ring();
+    }
+  }
+  else if (mixv1)
+  {
+    u32 idx, count = (bson_read_u32(mixv1) - 8) / 4;
+    saved_rate = bson_read_u32(mixv1 + 5);
+    if (saved_rate == sound_frequency)
+    {
+      acc_bits = bson_read_u32(mixv1 + 9);
+      memcpy(&audio_samples_accumulator, &acc_bits, sizeof(acc_bits));
+      mixv1 += 13;
+      for (idx = 0; idx < count; idx++, mixv1 += 4)
+        sound_buffer[(sound_buffer_base + idx) & BUFFER_SIZE_MASK] =
+          (s32)bson_read_u32(mixv1);
+    }
+    else
+    {
+      sound_frequency_changed();
+      sound_flush_ring();
+    }
+  }
+  else
+  {
+    /* Legacy state without a rate tag: recompute steps for active rate,
+     * and restore ring-buf if present at matching default rate. */
+    sound_frequency_changed();
+    if (ring)
+    {
+      if (bson_read_int32(snddoc, "audio-acc", &acc_bits))
+      {
+        float acc;
+        memcpy(&acc, &acc_bits, sizeof(acc));
+        if (acc >= 0.0f && acc < 1.0f)
+          audio_samples_accumulator = acc;
+      }
+      u32 idx, count = bson_read_u32(ring) / 4;
+      ring += 5;
+      for (idx = 0; idx < count; idx++, ring += 4)
+        sound_buffer[(sound_buffer_base + idx) & BUFFER_SIZE_MASK] =
+          (s32)bson_read_u32(ring);
+    }
+  }
+
   return true;
 }
 
-unsigned sound_write_savestate(u8 *dst)
+/* Samples of the ring that are mixed but not read out yet: up to the PSG
+ * write position, or to the last nonzero sample when direct sound runs
+ * ahead of it. An idle direct sound channel can be anywhere, but the ring
+ * is zeroed as it is read, so it adds nothing. */
+static u32 sound_pending_samples(u32 max_samples)
+{
+  u32 i, psg = (gbc_sound_buffer_index - sound_buffer_base) & BUFFER_SIZE_MASK;
+  u32 count  = psg;
+  for (i = 0; i < 2; i++)
+  {
+    u32 ds = (direct_sound_channel[i].buffer_index - sound_buffer_base) &
+             BUFFER_SIZE_MASK;
+    if (ds > count && ds <= max_samples)
+      count = ds;
+  }
+  while (count > psg &&
+         !sound_buffer[(sound_buffer_base + count - 1) & BUFFER_SIZE_MASK])
+    count--;
+  return count;
+}
+
+unsigned sound_write_savestate(u8 *dst, unsigned max_bytes)
 {
   int i;
+  u32 idx, count, max_samples, acc_bits;
   u8 *wbptr, *startp = dst;
   bson_start_document(dst, "sound", wbptr);
   bson_write_int32(dst, "on", sound_on);
@@ -841,6 +892,9 @@ unsigned sound_write_savestate(u8 *dst)
   bson_write_int32(dst, "gbc-ms-vol-right", gbc_sound_master_volume_right);
   bson_write_int32(dst, "gbc-ms-vol", gbc_sound_master_volume);
   bson_write_bytes(dst, "wav-samples", wave_samples, sizeof(wave_samples));
+  memcpy(&acc_bits, &audio_samples_accumulator, sizeof(acc_bits));
+  bson_write_int32(dst, "audio-acc", acc_bits);
+  bson_write_int32(dst, "rate", sound_frequency);
 
   for (i = 0; i < 2; i++)
   {
@@ -896,6 +950,21 @@ unsigned sound_write_savestate(u8 *dst)
     // No longer used fields, keep for backwards compatibility.
     bson_write_int32(dst, "env-step", 0);
     bson_finish_document(dst, wbptr2);
+  }
+
+  /* 15 bytes of element header and the end of the document */
+  max_samples = max_bytes - (unsigned)(dst - startp) - 16;
+  max_samples = MIN(max_samples / 4, BUFFER_SIZE);
+  count       = sound_pending_samples(max_samples);
+  if (count && count <= max_samples)
+  {
+    *dst++ = BSON_TYPE_BIN;
+    bson_write_cstring(dst, "ring-buf");
+    bson_write_u32(dst, count * 4);
+    *dst++ = 0;
+    for (idx = 0; idx < count; idx++)
+      bson_write_u32(dst,
+        (u32)sound_buffer[(sound_buffer_base + idx) & BUFFER_SIZE_MASK]);
   }
 
   bson_finish_document(dst, wbptr);

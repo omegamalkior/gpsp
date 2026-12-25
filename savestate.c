@@ -64,6 +64,48 @@ const u8* bson_find_key(const u8 *srcp, const char *key)
   return NULL;
 }
 
+/* Checks that every element (and those of nested documents) ends within
+ * max bytes, so that the lookups above can walk the document freely. */
+static bool bson_validate(const u8 *srcp, unsigned max, unsigned depth)
+{
+  unsigned doclen, pos = 4;
+  if (max < 5 || depth > 8)
+    return false;
+  doclen = bson_read_u32(srcp);
+  if (doclen < 5 || doclen > max || srcp[doclen - 1])
+    return false;
+
+  while (pos < doclen - 1) {
+    u8 tp = srcp[pos++];
+    unsigned skip, left;
+    const u8 *name_end = (const u8*)memchr(&srcp[pos], 0, doclen - 1 - pos);
+    if (!name_end)
+      return false;
+    pos  = (unsigned)(name_end - srcp) + 1;
+    left = doclen - 1 - pos;
+    if (left < 4)
+      return false;
+
+    if (tp == BSON_TYPE_INT32)
+      skip = 4;
+    else if (tp == BSON_TYPE_BIN) {
+      skip = bson_read_u32(&srcp[pos]);
+      if (left < 5 || skip > left - 5)
+        return false;
+      skip += 5;
+    }
+    else if (tp == BSON_TYPE_DOC || tp == BSON_TYPE_ARR) {
+      if (!bson_validate(&srcp[pos], left, depth + 1))
+        return false;
+      skip = bson_read_u32(&srcp[pos]);
+    }
+    else
+      return false;
+    pos += skip;
+  }
+  return true;
+}
+
 bool bson_read_int32(const u8 *srcp, const char *key, u32* value)
 {
   const u8* p = srcp ? bson_find_key(srcp, key) : NULL;
@@ -117,7 +159,8 @@ bool gba_load_state(const void* src)
   u32 i, tmp;
   u8* srcptr = (u8*)src;
   u32 docsize = bson_read_u32(srcptr);
-  if (docsize != GBA_STATE_MEM_SIZE)
+  if (docsize != GBA_STATE_MEM_SIZE ||
+      !bson_validate(srcptr, GBA_STATE_MEM_SIZE, 0))
     return false;
 
   if (!bson_read_int32(srcptr, "info-magic", &tmp) || tmp != GBA_STATE_MAGIC)
@@ -130,14 +173,16 @@ bool gba_load_state(const void* src)
       !input_check_savestate(srcptr) ||
       !main_check_savestate(srcptr) ||
       !memory_check_savestate(srcptr) ||
-      !sound_check_savestate(srcptr))
+      !sound_check_savestate(srcptr) ||
+      !link_sio_check_savestate(srcptr))
      return false;
 
   if (!(cpu_read_savestate(srcptr) &&
       input_read_savestate(srcptr) &&
       main_read_savestate(srcptr) &&
       memory_read_savestate(srcptr) &&
-      sound_read_savestate(srcptr)))
+      sound_read_savestate(srcptr) &&
+      link_sio_read_savestate(srcptr)))
   {
      // TODO: this should not happen if the validation above is accurate.
      return false;
@@ -159,6 +204,7 @@ bool gba_load_state(const void* src)
 
   instruction_count = 0;
   reg[OAM_UPDATED] = 1;
+  memset(&reg[PAL_UPDATED], 1, 16);
 
   return true;
 }
@@ -179,11 +225,10 @@ void gba_save_state(void* dst)
   wrptr += input_write_savestate(wrptr);
   wrptr += main_write_savestate(wrptr);
   wrptr += memory_write_savestate(wrptr);
-  wrptr += sound_write_savestate(wrptr);
-
-  // Keep the fixed state size and leave room for zpadding and the terminator.
-  if (wrptr - stptr < GBA_STATE_MEM_SIZE - 16)
-    wrptr += sound_write_pending(wrptr, GBA_STATE_MEM_SIZE - 16 - (wrptr - stptr));
+  wrptr += link_sio_write_savestate(wrptr);
+  /* What is left, less room for the padding element */
+  wrptr += sound_write_savestate(wrptr,
+      GBA_STATE_MEM_SIZE - (unsigned)(wrptr - stptr) - 64);
 
   // The padding space is pushed into a padding field for easy parsing
   {
@@ -193,6 +238,7 @@ void gba_save_state(void* dst)
     bson_write_cstring(wrptr, "zpadding");
     bson_write_u32(wrptr, padsize);
     *wrptr++ = 0;
+    memset(wrptr, 0, padsize);
     wrptr += padsize;
   }
 

@@ -97,6 +97,7 @@ _##symbol:
 .equ REG_V_FLAG,        (23 * 4)
 .equ REG_SLEEP_CYCLES,  (24 * 4)
 .equ OAM_UPDATED,       (25 * 4)
+.equ PAL_UPDATED,       (48 * 4)
 .equ REG_SAVE,          (26 * 4)
 
 .equ load_u8_tbl,           -(9 * 16 * ADDR_SIZE_BYTES)
@@ -118,6 +119,7 @@ _##symbol:
 .equ IORAM_OFF,          0xA8D00
 .equ SPSR_OFF,           0xA9100
 .equ RDMAP_OFF,          0xA9200
+.equ IBTC_OFF,           (RDMAP_OFF + 8*1024*ADDR_SIZE_BYTES)
 
 #define REG_CYCLES          %ebp
 
@@ -184,26 +186,75 @@ defsymbl(x86_update_gba)
   jne lookup_pc
   ret                                 # otherwise, go back to caller (resume)
 
-# Perform this on an indirect branch that will definitely go to
-# ARM code, IE anything that changes the PC in ARM mode except
-# for BX and data processing to PC with the S bit set.
+# Indirect branches. A hit in the indirect branch target cache jumps straight
+# to the translated block. The cache maps a guest PC and mode to a host
+# address: 1024 entries of {key, address} in the reg_base block, keyed
+# Thumb = pc | 1, ARM = (pc & ~3) | 2 (zero never matches), cleared by
+# flush_translation_cache_ram/rom. On a miss the C lookup fills the entry.
+# Uses ecx and edx; the key waits in REG_SAVE across the C call.
+
+.macro ibtc_index
+  mov %ecx, %edx
+  shr $12, %edx
+  xor %ecx, %edx                      # hash the key
+  and $0x7FE, %edx                    # 10 bit index, times two
+.endm
+
+.macro ibtc_branch lookup
+  ibtc_index
+  cmp %ecx, IBTC_OFF(REG_BASE, FULLREG(dx), ADDR_SIZE_BYTES)
+  jne 9f
+  add $ADDR_SIZE_BYTES, STACK_REG     # remove current return addr
+  jmp *(IBTC_OFF + ADDR_SIZE_BYTES)(REG_BASE, FULLREG(dx), ADDR_SIZE_BYTES)
+9:
+  mov %ecx, REG_SAVE(REG_BASE)
+  mov %eax, CARG1_REG
+#ifdef _WIN64
+  sub $32, %rsp
+  call \lookup
+  add $32, %rsp
+#else
+  call \lookup
+#endif
+  add $ADDR_SIZE_BYTES, STACK_REG     # remove current return addr
+  mov REG_SAVE(REG_BASE), %ecx
+  lea 1(FULLREG(ax)), FULLREG(dx)
+  cmp $1, FULLREG(dx)                 # failed lookups and bad targets
+  jbe 8f                              # are not cached
+  ibtc_index
+  mov %ecx, IBTC_OFF(REG_BASE, FULLREG(dx), ADDR_SIZE_BYTES)
+  mov FULLREG(ax), (IBTC_OFF + ADDR_SIZE_BYTES)(REG_BASE, FULLREG(dx), ADDR_SIZE_BYTES)
+8:
+  jmp *FULLREG(ax)
+.endm
+
+.macro ibtc_key_arm
+  mov %eax, %ecx
+  and $~3, %ecx
+  or $2, %ecx
+.endm
+
+.macro ibtc_key_thumb
+  mov %eax, %ecx
+  or $1, %ecx
+.endm
+
+# Indirect branch that will definitely go to ARM code, IE anything that
+# changes the PC in ARM mode except for BX and data processing to PC with
+# the S bit set.
 
 # arg0 (always in eax): GBA address to branch to
 defsymbl(x86_indirect_branch_arm)
-  mov %eax, CARG1_REG
-  CALL_FUNC(block_lookup_address_arm)
-  add $ADDR_SIZE_BYTES, STACK_REG    # remove current return addr
-  jmp *FULLREG(ax)
+  ibtc_key_arm
+  ibtc_branch fnm(block_lookup_address_arm)
 
 # For indirect branches that'll definitely go to Thumb. In
 # Thumb mode any indirect branches except for BX.
 
 # arg0 (always in eax): GBA address to branch to
 defsymbl(x86_indirect_branch_thumb)
-  mov %eax, CARG1_REG
-  CALL_FUNC(block_lookup_address_thumb)
-  add $ADDR_SIZE_BYTES, STACK_REG    # remove current return addr
-  jmp *FULLREG(ax)
+  ibtc_key_thumb
+  ibtc_branch fnm(block_lookup_address_thumb)
 
 # For indirect branches that can go to either Thumb or ARM,
 # mainly BX (also data processing to PC with S bit set, be
@@ -211,10 +262,16 @@ defsymbl(x86_indirect_branch_thumb)
 
 # arg0 (always in eax): GBA address to branch to
 defsymbl(x86_indirect_branch_dual)
-  mov %eax, CARG1_REG
-  CALL_FUNC(block_lookup_address_dual)
-  add $ADDR_SIZE_BYTES, STACK_REG    # remove current return addr
-  jmp *FULLREG(ax)
+  test $1, %eax
+  jnz 1f
+  add $2, %eax                        # two LSB are cleared after
+  andl $~0x20, REG_CPSR(REG_BASE)     # going to ARM mode
+  ibtc_key_arm
+  ibtc_branch fnm(block_lookup_address_arm)
+1:
+  orl $0x20, REG_CPSR(REG_BASE)       # going to Thumb mode
+  ibtc_key_thumb
+  ibtc_branch fnm(block_lookup_address_thumb)
 
 
 # Enter mutable GBA VRAM through the interpreter. The generated VRAM stub puts
@@ -251,6 +308,29 @@ execute_vram_common:
 ext_store_gpio8:              # No GPIO/RTC writes on byte or word access
 ext_store_gpio32:
 ext_store_backup16:           # Backup (flash) accessed via byte writes
+# Byte writes land on both halves of a BG halfword and are ignored in OBJ
+# memory, which starts at 0x14000 in the bitmap modes and 0x10000 otherwise.
+ext_store_vramtbl8:
+  mov %eax, %ecx
+  and $0x1FFFF, %ecx
+  cmp $0x10000, %ecx
+  jb ext_store_vram8
+  cmp $0x14000, %ecx
+  jae ext_store_ignore
+  mov IORAM_OFF(REG_BASE), %ecx       # DISPCNT
+  and $7, %ecx
+  cmp $3, %ecx
+  jae ext_store_vram8
+  ret
+
+.set ext_store_vramtbl16, ext_store_vram16
+.set ext_store_vramtbl32, ext_store_vram32
+
+# Byte writes to OAM are ignored
+.set ext_store_oamtbl8,  ext_store_ignore
+.set ext_store_oamtbl16, ext_store_oam16
+.set ext_store_oamtbl32, ext_store_oam32
+
 ext_store_backup32:
 ext_store_eeprom8:            # EEPROM accesses are performed using 16 bit DMA
 ext_store_eeprom32:
@@ -392,7 +472,7 @@ ext_store_palette8:
   jmp ext_store_palette16b    # perform 16bit palette write
 
 ext_store_palette16:
-  and $0x3FF, %eax            # wrap around address
+  and $0x3FE, %eax            # wrap around address and align to 16bits
 ext_store_palette16b:         # entry point for 8bit write
   mov %dx, PALETTE_RAM_OFF(REG_BASE, FULLREG(ax)) # write out palette value
   mov %edx, %ecx              # cx = dx
@@ -404,10 +484,13 @@ ext_store_palette16b:         # entry point for 8bit write
   or %edx, %ecx               # combine green component into ecx
   # write out the freshly converted palette value
   mov %cx, PALETTE_RAM_CNV_OFF(REG_BASE, FULLREG(ax))
+  mov %eax, %ecx
+  shr $6, %ecx                # flag these 32 colors as updated
+  movb $1, PAL_UPDATED(REG_BASE, FULLREG(cx))
   ret                         # done
 
 ext_store_palette32:
-  and $0x3FF, %eax            # wrap around address
+  and $0x3FC, %eax            # wrap around address and align to 32bits
   call ext_store_palette16b   # write first 16bits
   add $2, %eax                # go to next address
   shr $16, %edx               # go to next 16bits
@@ -600,8 +683,8 @@ return_to_main:
   ADDR_TYPE ext_store_iwram##asize        /* 0x03 IWRAM                    */;\
   ADDR_TYPE ext_store_io##asize           /* 0x04 I/O registers            */;\
   ADDR_TYPE ext_store_palette##asize      /* 0x05 Palette RAM              */;\
-  ADDR_TYPE ext_store_vram##asize         /* 0x06 VRAM                     */;\
-  ADDR_TYPE ext_store_oam##asize          /* 0x07 OAM RAM                  */;\
+  ADDR_TYPE ext_store_vramtbl##asize      /* 0x06 VRAM                     */;\
+  ADDR_TYPE ext_store_oamtbl##asize       /* 0x07 OAM RAM                  */;\
   ADDR_TYPE ext_store_gpio##asize         /* 0x08 gamepak (RTC or ignore)  */;\
   ADDR_TYPE ext_store_ignore              /* 0x09 gamepak, ignore          */;\
   ADDR_TYPE ext_store_ignore              /* 0x0A gamepak, ignore          */;\
@@ -672,6 +755,8 @@ defsymbl(reg_mode)
   .space 28   # padding
 defsymbl(memory_map_read)
   .space 8*1024*ADDR_SIZE_BYTES
+defsymbl(ibtc_table)
+  .space 1024*2*ADDR_SIZE_BYTES   # {key, host address}
 
 #ifndef MMAP_JIT_CACHE
   #error "x86 dynarec builds *require* MMAP_JIT_CACHE"

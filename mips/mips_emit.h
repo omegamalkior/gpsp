@@ -63,6 +63,7 @@ void execute_swi(u32 pc);
 void mips_cheat_hook(void);
 
 u32 execute_spsr_restore(u32 address);
+void mips_execute_block_user(u32 opcode, u32 pc);
 void execute_store_cpsr(u32 new_cpsr, u32 store_mask);
 void execute_store_spsr(u32 new_spsr, u32 store_mask);
 
@@ -317,6 +318,12 @@ u32 arm_to_mips_reg[] =
     generate_indirect_branch_arm();                                           \
   }                                                                           \
 
+/* (see arm_test_spsr_restore_check) */
+#define arm_test_spsr_restore()                                               \
+  generate_load_pc(reg_a0, (pc + 4));                                         \
+  generate_function_call(execute_spsr_restore);                               \
+  generate_indirect_branch_dual()                                             \
+
 #define check_store_reg_pc_flags(reg_index)                                   \
   if(reg_index == REG_PC)                                                     \
   {                                                                           \
@@ -509,6 +516,12 @@ u32 arm_to_mips_reg[] =
 
 #define generate_shift_reg(arm_reg, name, flags_op)                           \
   u32 rs = ((opcode >> 8) & 0x0F);                                            \
+  /* Only the bottom byte of rs counts (a shift by 256 is no shift) */        \
+  check_load_reg_pc(arm_reg_a1, rs, 8);                                       \
+  /* Rm = PC reads PC + 12 (index 15 is a scratch register, not the PC) */    \
+  check_load_reg_pc(arm_reg_a2, rm, 12);                                      \
+  mips_emit_andi(reg_a1, arm_to_mips_reg[rs], 0xFF);                          \
+  rs = arm_reg_a1;                                                            \
   generate_shift_reg_##name##_##flags_op(rm, rs);                             \
   rm = arm_reg                                                                \
 
@@ -1060,12 +1073,12 @@ u32 execute_spsr_restore_body(u32 address)
   generate_op_eors_imm(reg_temp, _rn)                                         \
 
 #define arm_generate_op_load_yes()                                            \
-  generate_load_reg_pc(reg_a1, rn, 8)                                         \
+  generate_load_reg_pc(reg_a1, rn, arm_data_proc_rn_pc())                     \
 
 #define arm_generate_op_load_no()                                             \
 
 #define arm_op_check_yes()                                                    \
-  check_load_reg_pc(arm_reg_a1, rn, 8)                                        \
+  check_load_reg_pc(arm_reg_a1, rn, arm_data_proc_rn_pc())                    \
 
 #define arm_op_check_no()                                                     \
 
@@ -1194,6 +1207,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   generate_load_reg(reg_a0, rm)                                               \
 
 #define arm_psr_load_new_imm()                                                \
+  ror(imm, imm, imm_ror);                                                     \
   generate_load_imm(reg_a0, imm)                                              \
 
 #define arm_psr_store_spsr()                                                  \
@@ -1313,16 +1327,32 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   generate_function_call_swap_delay(execute_aligned_load32);                  \
   generate_store_reg(reg_rv, i)                                               \
 
+/* The aligned load handlers take the PC from memory when a load leaves
+   mapped memory. */
+#define block_memory_pc_load()                                                \
+  generate_load_pc(reg_a1, (pc));                                             \
+  mips_emit_sw(reg_a1, reg_base, (REG_PC * 4))                                \
+
+#define block_memory_pc_store()                                               \
+
 #define arm_block_memory_store()                                              \
   generate_load_reg_pc(reg_a1, i, 8);                                         \
   generate_function_call_swap_delay(execute_aligned_store32)                  \
 
+/* (see arm_block_memory_s) */
+#define arm_block_memory_user()                                               \
+  generate_load_imm(reg_a0, opcode);                                          \
+  generate_load_pc(reg_a1, pc);                                               \
+  generate_function_call(mips_execute_block_user)                             \
+
 #define arm_block_memory_final_load(writeback_type)                           \
   arm_block_memory_load()                                                     \
 
+/* (The last register stored can be the PC: it stores the STM's address + 12,
+   as the other dynarecs do.) */
 #define arm_block_memory_final_store(writeback_type)                          \
   generate_load_pc(reg_a2, (pc + 4));                                         \
-  generate_load_reg(reg_a1, i);                                               \
+  generate_load_reg_pc(reg_a1, i, 12);                                        \
   arm_block_memory_writeback_post_store(writeback_type);                      \
   generate_function_call_swap_delay(execute_store_u32);                       \
 
@@ -1426,6 +1456,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   else                                                                        \
   {                                                                           \
     emit_align_reg(reg_a2, 2);                                                \
+    block_memory_pc_##access_type();                                          \
                                                                               \
     for(i = 0; i < 16; i++)                                                   \
     {                                                                         \
@@ -1456,10 +1487,12 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
 {                                                                             \
   arm_decode_swap();                                                          \
   cycle_count += 3;                                                           \
+  generate_load_pc(reg_a1, (pc));                                             \
   mips_emit_jal(mips_absolute_offset(execute_load_##type));                   \
   generate_load_reg(reg_a0, rn);                                              \
   generate_load_reg(reg_a0, rn);                                              \
   generate_load_reg(reg_a1, rm);                                              \
+  generate_load_pc(reg_a2, (pc + 4));                                         \
   mips_emit_jal(mips_absolute_offset(execute_store_##type));                  \
   generate_store_reg(reg_rv, rd);                                             \
 }                                                                             \
@@ -1576,6 +1609,9 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
 #define thumb_generate_shift_reg(name)                                        \
 {                                                                             \
   u32 original_rd = rd;                                                       \
+  /* Only the bottom byte of rs counts (a shift by 256 is no shift) */        \
+  mips_emit_andi(reg_a1, arm_to_mips_reg[rs], 0xFF);                          \
+  rs = arm_reg_a1;                                                            \
   if(check_generate_c_flag)                                                   \
   {                                                                           \
     generate_shift_reg_##name##_flags(rd, rs);                                \
@@ -1760,6 +1796,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   else                                                                        \
   {                                                                           \
     emit_align_reg(reg_a2, 2);                                                \
+    block_memory_pc_##access_type();                                          \
                                                                               \
     for(i = 0; i < 8; i++)                                                    \
     {                                                                         \
@@ -1886,7 +1923,10 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
    block_exits[block_exit_position].branch_target);                           \
   block_exit_position++                                                       \
 
+/* Match ARM32 dynarec Div and DivArm cycle costs (11 + 32 and 14 + 32
+ * cycles on top of the 64 the translator adds). */
 #define arm_hle_div(cpu_mode)                                                 \
+  cycle_count += 11 + 32;                                                     \
   mips_emit_div(reg_r0, reg_r1);                                              \
   mips_emit_mflo(reg_r0);                                                     \
   mips_emit_mfhi(reg_r1);                                                     \
@@ -1895,6 +1935,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address)
   mips_emit_subu(reg_r3, reg_r3, reg_a0);                                     \
 
 #define arm_hle_div_arm(cpu_mode)                                             \
+  cycle_count += 14 + 32;                                                     \
   mips_emit_div(reg_r1, reg_r0);                                              \
   mips_emit_mflo(reg_r0);                                                     \
   mips_emit_mfhi(reg_r1);                                                     \
@@ -2081,7 +2122,7 @@ static void emit_mem_access_loadop(
   };
 }
 
-#ifdef PIC
+#if defined(PIC) || defined(__PIC__)
   #define genccall(fn)                                         \
     mips_emit_lui(mips_reg_t9, ((u32)fn) >> 16);               \
     mips_emit_ori(mips_reg_t9, mips_reg_t9, ((u32)fn));        \
@@ -2167,7 +2208,8 @@ static void emit_pmemld_stub(
       (u32)&read_memory8s, (u32)&read_memory16s, (u32)&read_memory32 };
     u8 *direct1, *slow1, *direct2;
 
-    mips_emit_andi(reg_temp, reg_a0, 0xFFFF);
+    /* The registers are not mirrored: compare the whole offset. */
+    extract_bits(reg_temp, reg_a0, 0, 24);
     mips_emit_sltiu(reg_rv, reg_temp, 0x10);
     mips_emit_b_filler(bne, reg_rv, reg_zero, direct1);
     mips_emit_nop();
@@ -2201,11 +2243,15 @@ static void emit_pmemld_stub(
     mips_emit_srl(reg_rv, reg_a0, 14);
     mips_emit_b(bne, reg_zero, reg_rv, branch_offset(openld_core_ptrs[memop_number]));
 
-    // Check whether the read is allowed. Only within BIOS! (Ignore aligned, bad a1)
-    if (!aligned) {
+    // Check whether the read is allowed. Only within BIOS! (Aligned loads
+    // have their PC in memory)
+    if (aligned) {
+      mips_emit_lw(reg_temp, reg_base, ReOff_RegPC);
+      mips_emit_srl(reg_temp, reg_temp, 14);
+    } else {
       mips_emit_srl(reg_temp, reg_a1, 14);
-      mips_emit_b(bne, reg_zero, reg_temp, branch_offset(openld_core_ptrs[memop_number]));
     }
+    mips_emit_b(bne, reg_zero, reg_temp, branch_offset(openld_core_ptrs[memop_number]));
   }
   
   if (region >= 8 && region <= 12) {
@@ -2238,13 +2284,26 @@ static void emit_pmemld_stub(
     mips_emit_addu(reg_rv, reg_rv, reg_temp);
   } else if (region == 14) {
     // Read from flash, is a bit special, fn call
+    /* The backup bus is 8 bits wide: wider reads see the byte repeated. */
     emit_mem_call_ds(&read_backup, 0xFFFF);
-    if (!size && signext) {
+    if (size == 0) {
+      if (signext) {
+        extend_byte_signed(reg_rv, reg_rv);
+      }
+    } else if (size == 1 && signext && alignment) {
       extend_byte_signed(reg_rv, reg_rv);
-    } else if (size == 1 && alignment) {
-      extend_byte_signed(reg_rv, reg_rv);
-    } else if (size == 2) {
-      rotate_right(reg_rv, reg_rv, reg_temp, 8 * alignment);
+    } else {
+      mips_emit_sll(reg_temp, reg_rv, 8);
+      mips_emit_or(reg_rv, reg_rv, reg_temp);
+      if (size == 2) {
+        mips_emit_sll(reg_temp, reg_rv, 16);
+        mips_emit_or(reg_rv, reg_rv, reg_temp);
+      } else if (signext) {
+        mips_emit_sll(reg_rv, reg_rv, 16);
+        mips_emit_sra(reg_rv, reg_rv, 16);
+      } else if (alignment) {
+        rotate_right(reg_rv, reg_rv, reg_temp, 8);
+      }
     }
     generate_function_return_swap_delay();
     *tr_ptr = translation_ptr;
@@ -2322,10 +2381,44 @@ static void emit_pmemst_stub(
   // Add the stub to the table (add the JAL instruction encoded already)
   tmemst[memop_number][region] = (u32)translation_ptr;
 
+  if (region == 7 && size == 0) {
+    // Byte writes to OAM are ignored
+    mips_emit_srl(reg_temp, reg_a0, 24);
+    mips_emit_xori(reg_temp, reg_temp, 7);
+    mips_emit_b(bne, reg_temp, reg_zero, st_phndlr_branch(memop_number));
+    mips_emit_nop();
+    mips_emit_jr(mips_reg_ra);
+    mips_emit_nop();
+    *tr_ptr = translation_ptr;
+    return;
+  }
+
   // First check we are in the right memory region (same as loads)
   mips_emit_srl(reg_temp, reg_a0, 24);
   mips_emit_xori(reg_temp, reg_temp, region);
   mips_emit_b(bne, reg_zero, reg_temp, st_phndlr_branch(memop_number));
+
+  if (region == 6 && size == 0) {
+    // A byte lands on both halves of a BG halfword and is ignored in OBJ
+    // memory, which starts at 0x14000 in the bitmap modes and 0x10000
+    // otherwise. reg_temp gets the 16KB block within the 128KB mirror.
+    u8 *bgblock, *objblock;
+    extract_bits(reg_temp, reg_a0, 14, 3);
+    mips_emit_sltiu(reg_rv, reg_temp, 4);
+    mips_emit_b_filler(bne, reg_rv, reg_zero, bgblock);
+    mips_emit_xori(reg_temp, reg_temp, 4);
+    mips_emit_b_filler(bne, reg_temp, reg_zero, objblock);
+    mips_emit_lui(reg_rv, (((u32)io_registers + 0x8000) >> 16));
+    mips_emit_lhu(reg_rv, reg_rv, ((u32)io_registers & 0xffff));  // DISPCNT
+    mips_emit_andi(reg_rv, reg_rv, 7);
+    mips_emit_sltiu(reg_rv, reg_rv, 3);
+    mips_emit_b(beq, reg_rv, reg_zero, 3);    // bitmap mode: go on
+    mips_emit_nop();
+    generate_branch_patch_conditional(objblock, translation_ptr);
+    mips_emit_jr(mips_reg_ra);
+    mips_emit_nop();
+    generate_branch_patch_conditional(bgblock, translation_ptr);
+  }
 
   mips_emit_lui(reg_rv, ((base_addr + 0x8000) >> 16));
 
@@ -2454,6 +2547,11 @@ static void emit_palette_hdl(
   if (size == 0) {
     double_byte(reg_a1, reg_temp);    // value = value | (value << 8)
   }
+  // Flag these 32 colors as updated (a0 is free from here on)
+  mips_emit_srl(reg_temp, reg_rv, 6);
+  mips_emit_addu(reg_temp, reg_temp, reg_base);
+  mips_emit_ori(reg_a0, reg_zero, 1);
+  mips_emit_sb(reg_a0, reg_temp, (PAL_UPDATED * 4));
   mips_emit_addu(reg_rv, reg_rv, reg_base);
 
   // Store the data in real palette memory
@@ -2523,10 +2621,8 @@ static void emit_saveaccess_stub(u8 **tr_ptr) {
   tmemld[1][8] = (u32)translation_ptr;
   emit_mem_call(&write_gpio, 0xFE);
 
-  // These are for region 0xD where EEPROM is mapped. Addr is ignored
-  // Value is limited to one bit (both reading and writing!)
-  u32 *read_hndlr = (u32*)translation_ptr;
-  emit_mem_call(&read_eeprom, 0x3FF);
+  // This is for region 0xD where EEPROM is mapped. Addr is ignored
+  // Value is limited to one bit
   u32 *write_hndlr = (u32*)translation_ptr;
   emit_mem_call(&write_eeprom, 0x3FF);
 
@@ -2540,7 +2636,9 @@ static void emit_saveaccess_stub(u8 **tr_ptr) {
     mips_emit_xori(reg_rv, reg_temp, 0x0D);
     mips_emit_b(bne, reg_rv, reg_zero, branch_handlerid(opt));
     mips_emit_nop();
-    mips_emit_b(beq, reg_zero, reg_zero, branch_offset(read_hndlr));
+    // The C reader tells an EEPROM from plain cartridge space
+    mips_emit_b(beq, reg_zero, reg_zero,
+                branch_offset(openld_core_ptrs[ldopmap[opt][0]]));
   }
   // This is for stores
   for (strop = 0; strop <= 3; strop++) {
@@ -2549,7 +2647,14 @@ static void emit_saveaccess_stub(u8 **tr_ptr) {
     mips_emit_xori(reg_rv, reg_temp, 0x0D);
     mips_emit_b(bne, reg_rv, reg_zero, st_phndlr_branch(strop));
     mips_emit_nop();
-    mips_emit_b(beq, reg_zero, reg_zero, branch_offset(write_hndlr));
+    if (strop == 1) {
+      mips_emit_b(beq, reg_zero, reg_zero, branch_offset(write_hndlr));
+      mips_emit_nop();
+    } else {
+      // The EEPROM only listens to 16 bit writes
+      mips_emit_jr(mips_reg_ra);
+      mips_emit_nop();
+    }
   }
   
   // Flash/SRAM/Backup writes are only 8 byte supported

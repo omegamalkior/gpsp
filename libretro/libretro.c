@@ -62,6 +62,7 @@ bool ctr_translation_caches_ready(void)
 
 static s16 *audio_sample_buffer        = NULL;
 static float audio_samples_per_frame   = 0.0f;
+float audio_samples_accumulator        = 0.0f;
 
 /* Apply the gpsp_sound_rate core option. reinit_env is non-NULL only for
  * mid-session changes (retro_run variable check), where issuing
@@ -127,6 +128,7 @@ int sprite_limit = 1;
 static int rtc_mode = FEAT_AUTODETECT;
 static int rumble_mode = FEAT_AUTODETECT;
 static int serial_setting = SERIAL_MODE_AUTO;
+static struct retro_calendar_time_interface calendar_iface;
 
 u32 idle_loop_target_pc = 0xFFFFFFFF;
 u32 translation_gate_target_pc[MAX_TRANSLATION_GATES];
@@ -381,7 +383,13 @@ static void init_post_processing(void)
    if (!gba_screen_pixels_prev &&
        post_process_mix)
    {
+#ifdef _3DS
+      /* Must use the same allocator as gba_screen_pixels because
+       * video_post_process_mix swaps the two pointers every frame. */
+      gba_screen_pixels_prev = (u16*)linearMemAlign(GBA_SCREEN_BUFFER_SIZE, 128);
+#else
       gba_screen_pixels_prev = (u16*)malloc(GBA_SCREEN_BUFFER_SIZE);
+#endif
 
       if (!gba_screen_pixels_prev && log_cb)
          log_cb(RETRO_LOG_WARN,
@@ -521,9 +529,11 @@ static void netpacket_start(uint16_t client_id, retro_netpacket_send_t send_fn, 
 }
 
 // Netplay session ends.
-static void netpacket_stop() {
+static void netpacket_stop(void) {
   netpacket_send_fn_ptr = NULL;
   netpacket_pollrcv_fn_ptr = NULL;
+  if (serial_mode == SERIAL_MODE_RFU)
+    rfu_net_disconnect(-1);
 }
 
 static void netpacket_receive(const void* buf, size_t len, uint16_t client_id) {
@@ -551,6 +561,7 @@ static bool netpacket_connected(uint16_t client_id) {
      MAX_SERMULT_NETPLAYERS,   // SERIAL_MODE_SERIAL_AW1
      MAX_SERMULT_NETPLAYERS,   // SERIAL_MODE_SERIAL_AW2
      0,                        // SERIAL_MODE_AUTO
+     1,                        // SERIAL_MODE_LINK_CABLE
   };
   const u32 max_clients = maxpl[serial_mode] - 1U;
 
@@ -562,7 +573,10 @@ static bool netpacket_connected(uint16_t client_id) {
 }
 
 static void netpacket_disconnected(uint16_t client_id) {
-  netplay_num_clients--;
+  if (netplay_num_clients)
+    netplay_num_clients--;
+  if (serial_mode == SERIAL_MODE_RFU)
+    rfu_net_disconnect(client_id);
 }
 
 const struct retro_netpacket_callback netpacket_iface = {
@@ -756,6 +770,13 @@ void retro_init(void)
    // This interface is actually optional
    environ_cb(RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE, (void*)&netpacket_iface);
 
+   calendar_iface.interface_version = RETRO_CALENDAR_TIME_INTERFACE_VERSION;
+   if (environ_cb(RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE, &calendar_iface) &&
+       calendar_iface.interface_version >= 1)
+      rtc_set_calendar(&calendar_iface);
+   else
+      rtc_set_calendar(NULL);
+
    current_frameskip_type = no_frameskip;
    frameskip_threshold    = 0;
    frameskip_interval     = 0;
@@ -773,6 +794,7 @@ void retro_deinit(void)
 {
    perf_cb.perf_log();
    memory_term();
+   rtc_set_calendar(NULL);
 
 #if defined(MMAP_JIT_CACHE) && defined(HAVE_DYNAREC)
    if (rom_translation_cache)
@@ -807,13 +829,15 @@ void retro_deinit(void)
    linearFree(gba_screen_pixels);
    if (gba_processed_pixels)
       linearFree(gba_processed_pixels);
+   if (gba_screen_pixels_prev)
+      linearFree(gba_screen_pixels_prev);
 #else
    free(gba_screen_pixels);
    if (gba_processed_pixels)
       free(gba_processed_pixels);
-#endif
    if (gba_screen_pixels_prev)
       free(gba_screen_pixels_prev);
+#endif
 
    gba_screen_pixels      = NULL;
    gba_processed_pixels   = NULL;
@@ -821,6 +845,7 @@ void retro_deinit(void)
    video_post_process     = NULL;
    post_process_cc        = false;
    post_process_mix       = false;
+   mix_history_valid      = false;
 
    if (audio_sample_buffer)
       free(audio_sample_buffer);
@@ -830,10 +855,10 @@ void retro_deinit(void)
    audio_samples_accumulator = 0.0f;
 }
 
-static retro_time_t retro_perf_dummy_get_time_usec() { return 0; }
-static retro_perf_tick_t retro_perf_dummy_get_counter() { return 0; }
-static uint64_t retro_perf_dummy_get_cpu_features() { return 0; }
-static void retro_perf_dummy_log() {}
+static retro_time_t retro_perf_dummy_get_time_usec(void) { return 0; }
+static retro_perf_tick_t retro_perf_dummy_get_counter(void) { return 0; }
+static uint64_t retro_perf_dummy_get_cpu_features(void) { return 0; }
+static void retro_perf_dummy_log(void) {}
 static void retro_perf_dummy_counter(struct retro_perf_counter *counter) {};
 
 void retro_set_environment(retro_environment_t cb)
@@ -888,6 +913,7 @@ void retro_set_controller_port_device(unsigned port, unsigned device) {}
 
 void retro_reset(void)
 {
+   rtc_carry_elapsed_time();
    reset_gba();
    mix_history_valid = false;
 }
@@ -902,7 +928,6 @@ bool retro_serialize(void* data, size_t size)
    if (size != GBA_STATE_MEM_SIZE)
       return false;
 
-   memset (data,0, GBA_STATE_MEM_SIZE);
    gba_save_state(data);
 
    return true;
@@ -987,7 +1012,7 @@ static void extract_directory(char* buf, const char* path, size_t size)
 static void check_variables(bool started_from_load)
 {
    struct retro_variable var;
-   bool frameskip_type_prev;
+   frameskip_type frameskip_type_prev;
    bool post_process_cc_prev;
    bool post_process_mix_prev;
 
@@ -1081,6 +1106,8 @@ static void check_variables(bool started_from_load)
            serial_setting = SERIAL_MODE_SERIAL_AW2;
         else if (!strcmp(var.value, "gbp"))
            serial_setting = SERIAL_MODE_GBP;
+        else if (!strcmp(var.value, "cable"))
+           serial_setting = SERIAL_MODE_LINK_CABLE;
         else
            serial_setting = SERIAL_MODE_AUTO;
      }
@@ -1372,6 +1399,16 @@ bool retro_load_game(const struct retro_game_info* info)
    else
       rumble_cb = NULL;
 
+   /* The frontend has a link bus when it runs several consoles together, and
+    * then the cable is what they are joined with. Without one the cable is
+    * just not plugged in. */
+   if (serial_setting == SERIAL_MODE_LINK_CABLE ||
+       (serial_setting == SERIAL_MODE_AUTO && serial_mode != SERIAL_MODE_GBP))
+   {
+      if (link_sio_open(environ_cb))
+         serial_mode = SERIAL_MODE_LINK_CABLE;
+   }
+
    reset_gba();
 
    set_memory_descriptors();
@@ -1387,6 +1424,8 @@ bool retro_load_game_special(unsigned game_type,
 
 void retro_unload_game(void)
 {
+   link_sio_close();
+
    if (libretro_ff_enabled)
       set_fastforward_override(false);
 
@@ -1432,6 +1471,7 @@ void retro_run(void)
 
    input_poll_cb();
    update_input();
+   rtc_frame_update();
 
    rumble_frame_reset();
 
@@ -1505,6 +1545,9 @@ void retro_run(void)
       update_audio_latency = false;
    }
 
+   if (serial_mode == SERIAL_MODE_LINK_CABLE)
+      link_sio_frame_start();
+
    /* This runs just a frame */
    #ifdef HAVE_DYNAREC
    if (dynarec_enable)
@@ -1533,6 +1576,9 @@ void retro_run(void)
      break;
    case SERIAL_MODE_SERIAL_POKE:
      serialpoke_frame_update();
+     break;
+   case SERIAL_MODE_LINK_CABLE:
+     link_sio_frame_end();
      break;
    };
 

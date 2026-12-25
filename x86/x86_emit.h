@@ -1127,6 +1127,12 @@ u32 function_cc execute_spsr_restore(u32 address)
   return address;
 }
 
+/* (see arm_test_spsr_restore_check) */
+#define arm_test_spsr_restore()                                               \
+  generate_load_pc(arg0, (pc + 4));                                           \
+  generate_c_function_call(execute_spsr_restore);                             \
+  generate_indirect_branch_dual()                                             \
+
 #define generate_store_reg_pc_flags(ireg, reg_index)                          \
   generate_store_reg(ireg, reg_index);                                        \
   if(reg_index == 15)                                                         \
@@ -1329,14 +1335,14 @@ u32 function_cc execute_spsr_restore(u32 address)
 #define arm_data_proc(name, type, flags_op)                                   \
 {                                                                             \
   arm_data_proc_##type();                                                     \
-  generate_load_reg_pc(a1, rn, 8);                                            \
+  generate_load_reg_pc(a1, rn, arm_data_proc_rn_pc());                        \
   arm_data_proc_##name(rd, generate_store_reg_pc_##flags_op);                 \
 }                                                                             \
 
 #define arm_data_proc_test(name, type)                                        \
 {                                                                             \
   arm_data_proc_##type();                                                     \
-  generate_load_reg_pc(a1, rn, 8);                                            \
+  generate_load_reg_pc(a1, rn, arm_data_proc_rn_pc());                        \
   arm_data_proc_test_##name();                                                \
 }                                                                             \
 
@@ -1653,6 +1659,12 @@ u32 execute_store_cpsr_body()
   arm_block_memory_adjust_pc_##access_type();                                 \
 }                                                                             \
 
+/* (see arm_block_memory_s; ARM registers live in reg[] here) */
+#define arm_block_memory_user()                                               \
+  generate_load_imm(arg0, opcode);                                            \
+  generate_load_imm(arg1, pc);                                                \
+  generate_c_function_call(execute_arm_block_user)                            \
+
 #define arm_swap(type)                                                        \
 {                                                                             \
   arm_decode_swap();                                                          \
@@ -1664,6 +1676,7 @@ u32 execute_store_cpsr_body()
   generate_load_reg(a0, rn);                                                  \
   generate_load_reg(a1, rm);                                                  \
   generate_store_reg(a2, rd);                                                 \
+  generate_store_reg_i32(pc + 4, REG_PC);                                     \
   generate_function_call(execute_store_##type);                               \
 }                                                                             \
 
@@ -1819,7 +1832,8 @@ u32 execute_store_cpsr_body()
 
 #define generate_shift_load_operands_reg()                                    \
   generate_load_reg(a0, rd);                                                  \
-  generate_load_reg(a1, rs)                                                   \
+  generate_load_reg(a1, rs);                                                  \
+  generate_and_imm(a1, 0xFF)  /* (only the bottom byte counts) */             \
 
 #define generate_shift_load_operands_imm()                                    \
   generate_load_reg(a0, rs);                                                  \
@@ -2280,15 +2294,28 @@ static void function_cc execute_swi(u32 pc)
    block_exits[block_exit_position].branch_target);                           \
   block_exit_position++                                                       \
 
+/* Match ARM32 dynarec Div and DivArm cycle costs (11 + 32 and 14 + 32
+ * cycles on top of the 64 the translator adds). */
 #define arm_hle_div(cpu_mode)                                                 \
 {                                                                             \
-  u8 *jmpinst;                                                                \
+  u8 *jmpinst, *jmpneg, *jmpdone;                                             \
+  cycle_count += 11 + 32;                                                     \
   generate_load_reg(a0, 0);                                                   \
   generate_load_reg(a2, 1);                                                   \
   generate_cmp_imm(a2, 0);                                                    \
   x86_emit_j_filler(x86_condition_code_z, jmpinst);                           \
+  /* By -1: the quotient is just -n (idiv faults on 0x80000000 / -1) */     \
+  generate_cmp_imm(a2, 0xFFFFFFFF);                                           \
+  x86_emit_j_filler(x86_condition_code_nz, jmpneg);                           \
+  generate_load_imm(a1, 0);                                                   \
+  generate_sub(a1, a0);                                                       \
+  generate_mov(a0, a1);                                                       \
+  generate_load_imm(a1, 0);                                                   \
+  x86_emit_jmp_filler(jmpdone);                                               \
+  generate_branch_patch_conditional(jmpneg, translation_ptr);                 \
   x86_emit_cdq();                                                             \
   x86_emit_idiv_eax_reg(ecx);                                                 \
+  generate_branch_patch_unconditional(jmpdone, translation_ptr);              \
   generate_store_reg(a0, 0);                                                  \
   generate_store_reg(a1, 1);                                                  \
   generate_mov(a1, a0);                                                       \
@@ -2301,13 +2328,24 @@ static void function_cc execute_swi(u32 pc)
 
 #define arm_hle_div_arm(cpu_mode)                                             \
 {                                                                             \
-  u8 *jmpinst;                                                                \
+  u8 *jmpinst, *jmpneg, *jmpdone;                                             \
+  cycle_count += 14 + 32;                                                     \
   generate_load_reg(a0, 1);                                                   \
   generate_load_reg(a2, 0);                                                   \
   generate_cmp_imm(a2, 0);                                                    \
   x86_emit_j_filler(x86_condition_code_z, jmpinst);                           \
+  /* By -1: the quotient is just -n (idiv faults on 0x80000000 / -1) */     \
+  generate_cmp_imm(a2, 0xFFFFFFFF);                                           \
+  x86_emit_j_filler(x86_condition_code_nz, jmpneg);                           \
+  generate_load_imm(a1, 0);                                                   \
+  generate_sub(a1, a0);                                                       \
+  generate_mov(a0, a1);                                                       \
+  generate_load_imm(a1, 0);                                                   \
+  x86_emit_jmp_filler(jmpdone);                                               \
+  generate_branch_patch_conditional(jmpneg, translation_ptr);                 \
   x86_emit_cdq();                                                             \
   x86_emit_idiv_eax_reg(ecx);                                                 \
+  generate_branch_patch_unconditional(jmpdone, translation_ptr);              \
   generate_store_reg(a0, 0);                                                  \
   generate_store_reg(a1, 1);                                                  \
   generate_mov(a1, a0);                                                       \

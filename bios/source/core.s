@@ -89,7 +89,9 @@ swi_vector:
 	orr r11, r11, #0x1f
 	msr cpsr_cf, r11
 	
-	@ We have to now save system-mode lr register as well
+	@ We have to now save system-mode lr register as well (plus r2 and r3;
+	@ Div and DivArm overwrite the saved r3 slot on the stack with |quotient|,
+	@ while all other SWIs preserve caller r3 across compiled C handlers)
 	stmfd sp!, {r2, r3, lr}
 	
 	@ Set return address
@@ -98,7 +100,7 @@ swi_vector:
 	bx r12
 	
 swi_complete:
-	@ Restore system mode lr
+	@ Restore system mode r2, r3 (or |quotient| from Div/DivArm) and lr
 	ldmfd sp!, {r2, r3, lr}
 	
 	@ Go back to supervisor mode to get back to that stack

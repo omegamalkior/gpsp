@@ -893,12 +893,16 @@ static inline void render_scanline_bitmap(
     if (source_x < 0) {
       // The bitmap starts somewhere after "start", skip those pixels.
       u32 delta = (-source_x + 255) >> 8;
+      if (start >= end || delta >= end - start)
+        return;
       dst_ptr += delta;
       start += delta;
       source_x = 0;
     }
 
     u32 pixel_x = (u32)(source_x >> 8);
+    if (start >= end || pixel_x >= width)
+      return;
     u32 pixcnt = MIN(end - start, width - pixel_x);
     pixfmt *valptr = &src_ptr[pixel_x + (pixel_y * width)];
     pixfmt val = 0;
@@ -1487,7 +1491,7 @@ void render_scanline_objs(
     bool is_trans = ((obj_attr0 >> 10) & 0x3) == OBJ_MOD_SEMITRAN;
 
     t_sprite obji = {
-      .obj_x = (s32)(obj_attr1 << 23) >> 23,
+      .obj_x = (s32)((u32)obj_attr1 << 23) >> 23,
       .obj_y = obj_attr0 & 0xFF,
       .obj_w = obj_dim_table[obj_shape][obj_size][0],
       .obj_h = obj_dim_table[obj_shape][obj_size][1],
@@ -1613,7 +1617,7 @@ static void order_obj(u32 video_mode)
 
     if(((obj_y + obj_height) > 0) && (obj_y < 160))
     {
-      s32 obj_x = (s32)(obj_attr1 << 23) >> 23;
+      s32 obj_x = (s32)((u32)obj_attr1 << 23) >> 23;
 
       if(((obj_x + obj_width) > 0) && (obj_x < 240))
       {
@@ -1741,12 +1745,45 @@ typedef enum
   BLEND_DARK,   // Same but with darken effecg
 } blendtype;
 
-// Keep the two weighted terms at full precision until the final shift.
-// Rounding each separately makes even pure white darker during a fade-in.
-static inline u16 apply_brightness(u16 color, u32 white, u32 brightness) {
-  u32 expanded = (color | ((u32)color << 16)) & BLND_MSK;
-  u32 result = ((white + expanded * (16 - brightness)) >> 4) & BLND_MSK;
+// Brighten/darken work through a palette of 1024 colors, indexed by the
+// color index plus the 1st target bit: the lower half is the palette itself
+// and the upper half is the same palette with the effect applied. It is
+// rebuilt when the effect changes, and palette stores (PAL_UPDATED) refresh
+// just the 32 color groups they touch.
+static u16 palette_fade[1024];
+static u32 palette_fade_key = ~0U;
+
+// Keep the two weighted terms at full precision until the final shift
+// so pure white stays FFDF instead of dimming to F7DE during fades.
+static inline u16 fade_color(u16 pixcol, u32 white, u32 brightness) {
+  u32 epixel = (pixcol | ((u32)pixcol << 16)) & BLND_MSK;
+  u32 result = ((white + epixel * (16 - brightness)) >> 4) & BLND_MSK;
   return (result >> 16) | result;
+}
+
+static const u16 *fade_palette(bool dark, u32 brightness) {
+  u32 key = brightness | (dark ? 0x100 : 0);
+  u32 rebuild = (key != palette_fade_key);
+
+  if (rebuild || (reg[PAL_UPDATED] | reg[PAL_UPDATED + 1] |
+                  reg[PAL_UPDATED + 2] | reg[PAL_UPDATED + 3])) {
+    u32 white = dark ? 0 : BLND_MSK * brightness;
+    u8 *updated = (u8*)&reg[PAL_UPDATED];
+    u32 group, i;
+
+    for (group = 0; group < 16; group++) {
+      if (rebuild || updated[group]) {
+        for (i = group * 32; i < group * 32 + 32; i++) {
+          u16 pixcol = palette_ram_converted[i];
+          palette_fade[i] = pixcol;
+          palette_fade[i + 512] = fade_color(pixcol, white, brightness);
+        }
+        updated[group] = 0;
+      }
+    }
+    palette_fade_key = key;
+  }
+  return palette_fade;
 }
 
 // Applies blending (and optional brighten/darken) effect to a bunch of
@@ -1763,6 +1800,11 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
   u32 blend_a = MIN(16, (bldalpha >> 0) & 0x1F);
   u32 blend_b = MIN(16, (bldalpha >> 8) & 0x1F);
 
+  bool fade = (bldtype == BLEND_DARK || bldtype == BLEND_BRIGHT);
+  const u16 *pal = fade ? fade_palette(bldtype == BLEND_DARK, brightf)
+                        : palette_ram_converted;
+  u32 palmsk = fade ? 0x3FF : 0x1FF;
+
   bool can_saturate = blend_a + blend_b > 16;
 
   if (can_saturate) {
@@ -1777,9 +1819,9 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
       if ((st_objs && force_blend) || (do_blend && bldtype == BLEND_ONLY)) {
         // Top pixel is 1st target, pixel below is 2nd target. Blend!
         // Mask aligned byte offsets so ARM can fold each shift into AND.
-        const u8 *pal = (const u8 *)palette_ram_converted;
-        u32 p1 = *(const u16 *)(pal + ((pixpair << 1) & 0x3FE));
-        u32 p2 = *(const u16 *)(pal + ((pixpair >> 15) & 0x3FE));
+        const u8 *pal8 = (const u8 *)palette_ram_converted;
+        u32 p1 = *(const u16 *)(pal8 + ((pixpair << 1) & 0x3FE));
+        u32 p2 = *(const u16 *)(pal8 + ((pixpair >> 15) & 0x3FE));
         u32 p1e = (p1 | (p1 << 16)) & BLND_MSK;
         u32 p2e = (p2 | (p2 << 16)) & BLND_MSK;
         u32 pfe = (((p1e * blend_a) + (p2e * blend_b)) >> 4);
@@ -1791,15 +1833,9 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
         pfe &= BLND_MSK;
         dst[start++] = (pfe >> 16) | pfe;
       }
-      else if ((bldtype == BLEND_DARK || bldtype == BLEND_BRIGHT) &&
-               (pixpair & 0x200) == 0x200) {
-        // Top pixel is 1st-target, can still apply bright/dark effect.
-        u16 pidx = palette_ram_converted[pixpair & 0x1FF];
-        u32 white = bldtype == BLEND_DARK ? 0 : BLND_MSK * brightf;
-        dst[start++] = apply_brightness(pidx, white, brightf);
-      }
       else {
-        dst[start++] = palette_ram_converted[pixpair & 0x1FF];   // No effects
+        // A 1st-target pixel takes the bright/dark effect, others none.
+        dst[start++] = pal[pixpair & palmsk];
       }
     }
   } else {
@@ -1810,76 +1846,33 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
       if ((st_objs && force_blend) || (do_blend && bldtype == BLEND_ONLY)) {
         // Top pixel is 1st target, pixel below is 2nd target. Blend!
         // Mask aligned byte offsets so ARM can fold each shift into AND.
-        const u8 *pal = (const u8 *)palette_ram_converted;
-        u32 p1 = *(const u16 *)(pal + ((pixpair << 1) & 0x3FE));
-        u32 p2 = *(const u16 *)(pal + ((pixpair >> 15) & 0x3FE));
+        const u8 *pal8 = (const u8 *)palette_ram_converted;
+        u32 p1 = *(const u16 *)(pal8 + ((pixpair << 1) & 0x3FE));
+        u32 p2 = *(const u16 *)(pal8 + ((pixpair >> 15) & 0x3FE));
         u32 p1e = (p1 | (p1 << 16)) & BLND_MSK;
         u32 p2e = (p2 | (p2 << 16)) & BLND_MSK;
         u32 pfe = (((p1e * blend_a) + (p2e * blend_b)) >> 4) & BLND_MSK;
         dst[start++] = (pfe >> 16) | pfe;
       }
-      else if ((bldtype == BLEND_DARK || bldtype == BLEND_BRIGHT) &&
-               (pixpair & 0x200) == 0x200) {
-        // Top pixel is 1st-target, can still apply bright/dark effect.
-        u16 pidx = palette_ram_converted[pixpair & 0x1FF];
-        u32 white = bldtype == BLEND_DARK ? 0 : BLND_MSK * brightf;
-        dst[start++] = apply_brightness(pidx, white, brightf);
-      }
       else {
-        dst[start++] = palette_ram_converted[pixpair & 0x1FF];   // No effects
+        // A 1st-target pixel takes the bright/dark effect, others none.
+        dst[start++] = pal[pixpair & palmsk];
       }
     }
   }
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-typedef u32 __attribute__((may_alias)) u32_alias;
-#else
-typedef u32 u32_alias;
-#endif
-
-template <blendtype bldtype>
-static inline u16 brightness_pixel(u32 spix, u32 pa, u32 brightness) {
-  u16 pixcol = palette_ram_converted[spix & 0x1FF];
-
-  if ((spix & 0x200) == 0x200) {
-    // Pixel is 1st target, can apply color effect.
-    pixcol = apply_brightness(pixcol, pa, brightness);
-  }
-  return pixcol;
 }
 
 // Applies brighten/darken effect to a bunch of color-indexed pixels.
-// Works on pixel pairs and reuses the result while the pair repeats.
 template <blendtype bldtype>
 static void merge_brightness(u32 start, u32 end, u16 *srcdst) {
   u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
-  u32 pa = bldtype == BLEND_DARK ? 0 : BLND_MSK * brightness;
-  u16 *p = &srcdst[start];
-  u16 *pe = &srcdst[end];
+  const u16 *pal = fade_palette(bldtype == BLEND_DARK, brightness);
 
-  if (p < pe && ((uintptr_t)p & 2)) {
-    *p = brightness_pixel<bldtype>(*p, pa, brightness);
-    p++;
+  // Bit 9 marks a 1st target pixel, which takes the effect.
+  while (start < end) {
+    srcdst[start] = pal[srcdst[start] & 0x3FF];
+    start++;
   }
-  if (pe - p >= 2) {
-    u32_alias *w = (u32_alias*)p;
-    u32_alias *we = w + (pe - p) / 2;
-    u32 last_in = ~*w;
-    u32 last_out = 0;
-    while (w < we) {
-      u32 in = *w;
-      if (in != last_in) {
-        last_in = in;
-        last_out = brightness_pixel<bldtype>(in & 0xFFFF, pa, brightness) |
-                   (brightness_pixel<bldtype>(in >> 16, pa, brightness) << 16);
-      }
-      *w++ = last_out;
-    }
-    p = (u16*)w;
-  }
-  if (p < pe)
-    *p = brightness_pixel<bldtype>(*p, pa, brightness);
 }
 
 // Fills a segment using the backdrop color (in the right mode).
@@ -1905,7 +1898,7 @@ static void render_backdrop(u32 start, u32 end, u16 *scanline) {
   if (bd_1st_target && (effect == COL_EFFECT_BRIGHT || effect == COL_EFFECT_DARK)) {
     u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
     u32 white = effect == COL_EFFECT_BRIGHT ? BLND_MSK * brightness : 0;
-    pixcol = apply_brightness(pixcol, white, brightness);
+    pixcol = fade_color(pixcol, white, brightness);
   }
 
   // Fill the line with that color
@@ -2392,6 +2385,18 @@ void update_scanline(void)
     memset(screen_offset, 0xff, 240*sizeof(u16));
   else
     render_scanline_window(screen_offset);
+
+  /* Green swap: each pixel pair exchanges its green channel, in place. */
+  if (read_ioreg(REG_GRNSWP) & 1)
+  {
+    u32 x;
+    for (x = 0; x < 240; x += 2)
+    {
+      u16 swap = (screen_offset[x] ^ screen_offset[x + 1]) & GREEN_MASK;
+      screen_offset[x]     ^= swap;
+      screen_offset[x + 1] ^= swap;
+    }
+  }
 
   // Mode 0 does not use any affine params at all.
   if (video_mode) {

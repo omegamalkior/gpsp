@@ -55,6 +55,12 @@ void execute_vram_thumb(u32 address);
 void execute_store_cpsr(u32 new_cpsr);
 u32 execute_store_cpsr_body(u32 _cpsr, u32 store_mask, u32 address);
 u32 execute_spsr_restore(u32 address);
+void arm_execute_block_user(u32 opcode, u32 pc);
+void arm_block_load(void);
+void arm_block_store(void);
+void arm_block_store_safe(void);
+u32 arm_block_load_slow(u32 address, u32 meta);
+u32 arm_block_store_slow(u32 address, u32 meta, u32 safe);
 
 void execute_swi_arm(u32 pc);
 void execute_swi_thumb(u32 pc);
@@ -74,6 +80,11 @@ void execute_swi_thumb(u32 pc);
 #define armfn_indirect_dual_arm   12
 #define armfn_indirect_dual_thumb 13
 #define armfn_debug_trace         14
+#define armfn_block_user          15
+/* 16 to 19 are the palette update bytes (PAL_UPDATED) */
+#define armfn_block_load          20
+#define armfn_block_store         21
+#define armfn_block_store_safe    22
 
 #define STORE_TBL_OFF     0x118
 #define SPSR_RAM_OFF      0x100
@@ -450,46 +461,13 @@ u32 arm_disect_imm_32bit(u32 imm, u32 *stores, u32 *rotations)
   write32(new_pc);                                                            \
   generate_branch_filler(ARMCOND_AL, writeback_location)                      \
 
-/* Checks the cycle counter (negative means there are cycles left) using a
-   regular conditional branch, which the CPU can predict, unlike a computed
-   jump. Guest flags live in the host CPSR, so they are saved in reg_a2
-   (preserved by the update handler, which only returns here if the PC did
-   not change, so flags are still valid). Any pending cycle update is folded
-   into the check (adds), and the update call sits after the block exit
-   branch, so the common path is straight-line code. */
 #define generate_branch_update(writeback_location, new_pc, mode)              \
-{                                                                             \
-  u8 *upd_restore, *upd_back;                                                 \
-  ARM_MRS_CPSR(0, reg_a2);                                                    \
-  if(cycle_count & 0xFF)                                                      \
-  {                                                                           \
-    if(cycle_count >> 8)                                                      \
-    {                                                                         \
-      ARM_ADD_REG_IMM(0, reg_cycles, reg_cycles, (cycle_count >> 8) & 0xFF,   \
-       arm_imm_lsl_to_rot(8));                                                \
-    }                                                                         \
-    ARM_ADDS_REG_IMM(0, reg_cycles, reg_cycles, (cycle_count & 0xFF), 0);     \
-  }                                                                           \
-  else if(cycle_count)                                                        \
-  {                                                                           \
-    ARM_ADDS_REG_IMM(0, reg_cycles, reg_cycles, (cycle_count >> 8) & 0xFF,    \
-     arm_imm_lsl_to_rot(8));                                                  \
-  }                                                                           \
-  else                                                                        \
-  {                                                                           \
-    ARM_CMP_REG_IMM(0, reg_cycles, 0, 0);                                     \
-  }                                                                           \
-  cycle_count = 0;                                                            \
-  ARM_B_COND(0, ARMCOND_PL, 2);            /* no cycles left: update */       \
-  upd_restore = translation_ptr;                                              \
-  ARM_MSR_REG(0, ARM_PSR_F, reg_a2, ARM_CPSR);                                \
-  generate_branch_filler(ARMCOND_AL, writeback_location);                     \
+  ARM_MOV_REG_IMMSHIFT(0, reg_a0, reg_cycles, ARMSHIFT_LSR, 31);              \
+  /* If counter is negative, skip the update call (2 insts) */                \
+  ARM_ADD_REG_IMMSHIFT(0, ARMREG_PC, ARMREG_PC, reg_a0, ARMSHIFT_LSL, 3);     \
   write32(new_pc);                                                            \
   generate_function_far_call(armfn_gbaup_##mode);   /* 2 instructions */      \
-  upd_back = translation_ptr;                                                 \
-  ARM_B(0, 0);                                                                \
-  generate_branch_patch_unconditional(upd_back, upd_restore);                 \
-}                                                                             \
+  generate_branch_filler(ARMCOND_AL, writeback_location)                      \
 
 
 #define generate_branch_no_cycle_update(writeback_location, new_pc, mode)     \
@@ -502,13 +480,8 @@ u32 arm_disect_imm_32bit(u32 imm, u32 *stores, u32 *rotations)
     generate_branch_update(writeback_location, new_pc, mode);                 \
   }                                                                           \
 
-/* The pending cycle update is emitted by generate_branch_update (the idle
-   loop version needs it done before) */
 #define generate_branch_cycle_update(writeback_location, new_pc, mode)        \
-  if(pc == idle_loop_target_pc)                                               \
-  {                                                                           \
-    generate_cycle_update();                                                  \
-  }                                                                           \
+  generate_cycle_update();                                                    \
   generate_branch_no_cycle_update(writeback_location, new_pc, mode)           \
 
 /* a0 holds the destination */
@@ -710,6 +683,17 @@ u32 thumb_prepare_load_reg_pc(u8 **tptr, u32 scratch_reg, u32 reg_index, u32 pc_
   {                                                                           \
     arm_complete_store_reg(scratch_reg, reg_index);                           \
   }                                                                           \
+}                                                                             \
+
+/* (see arm_test_spsr_restore_check; execute_spsr_restore does not return) */
+#define arm_test_spsr_restore()                                               \
+{                                                                             \
+  generate_load_pc(reg_a0, (pc + 4));                                         \
+  if(condition == 0x0E)                                                       \
+  {                                                                           \
+    generate_cycle_update();                                                  \
+  }                                                                           \
+  generate_function_far_call(armfn_spsr_restore);                             \
 }                                                                             \
 
 #define arm_complete_store_reg_pc_flags(scratch_reg, reg_index)               \
@@ -1113,7 +1097,8 @@ u32 execute_spsr_restore_body(u32 pc)
 
 
 #define arm_prepare_load_rn_yes()                                             \
-  u32 _rn = arm_prepare_load_reg_pc(&translation_ptr, reg_rn, rn, pc + 8)     \
+  u32 _rn = arm_prepare_load_reg_pc(&translation_ptr, reg_rn, rn,             \
+                                    pc + arm_data_proc_rn_pc())               \
 
 #define arm_prepare_load_rn_no()                                              \
 
@@ -1265,6 +1250,111 @@ u32 execute_spsr_restore_body(u32 pc)
 #define arm_psr_read(op_type, psr_reg)                                        \
   arm_psr_read_##psr_reg()                                                    \
 
+/* Block transfers of two or more words call arm_block_load/store (see
+   arm_stub.S), which hand back a host address when every word is in one
+   stretch of IWRAM or EWRAM; the words then move with one or two
+   instructions each. Anything else goes through these two, with the cached
+   registers flushed to reg[]. The meta word after the call has the register
+   list (bits 0-14), whether a last word is loaded as the new PC (bit 16)
+   and the word count (bits 24-31). */
+
+#define BLOCK_META_PC  (1 << 16)
+
+u32 arm_block_load_slow(u32 address, u32 meta)
+{
+  u32 i;
+  for(i = 0; i < 15; i++)
+  {
+    if((meta >> i) & 0x01)
+    {
+      reg[i] = read_memory32(address);
+      address += 4;
+    }
+  }
+  if(meta & BLOCK_META_PC)
+    return read_memory32(address);
+  return 0;
+}
+
+/* Unless safe, the last word is left to the store handler, which checks
+   for code and interrupts: its address is returned and its value is left
+   in REG_SAVE. */
+u32 arm_block_store_slow(u32 address, u32 meta, u32 safe)
+{
+  u32 i;
+  u32 count = meta >> 24;
+  for(i = 0; i < 15; i++)
+  {
+    if((meta >> i) & 0x01)
+    {
+      count--;
+      if(!safe && !count)
+      {
+        reg[REG_SAVE] = reg[i];
+        break;
+      }
+      write_memory32(address, reg[i]);
+      address += 4;
+    }
+  }
+  return address;
+}
+
+/* The call, the PC word the handlers expect after it, a branch over the
+   rest (where the slow path returns to), and the meta word. */
+#define generate_block_call(function_number, pc_word, meta)                   \
+  generate_function_far_call(function_number);                                \
+  write32(pc_word);                                                           \
+  block_skip = translation_ptr;                                               \
+  write32(0);                                                                 \
+  write32(meta)                                                               \
+
+#define generate_block_call_end()                                             \
+  *((u32 *)block_skip) = 0xEA000000 |                                         \
+   arm_relative_offset(block_skip, translation_ptr)                           \
+
+/* ldr/str reg, [a0], #4 for each register, through a1 when it is not a
+   cached one */
+#define generate_block_body_load(allocation, list)                            \
+  for(i = 0; i < 15; i++)                                                     \
+  {                                                                           \
+    if(((list) >> i) & 0x01)                                                  \
+    {                                                                         \
+      u32 block_reg = allocation[i];                                          \
+      if(block_reg != mem_reg)                                                \
+      {                                                                       \
+        write32(0xE4900004 | (reg_a0 << 16) | (block_reg << 12));             \
+      }                                                                       \
+      else                                                                    \
+      {                                                                       \
+        write32(0xE4900004 | (reg_a0 << 16) | (reg_a1 << 12));                \
+        ARM_STR_IMM(0, reg_a1, reg_base, (i * 4));                            \
+      }                                                                       \
+    }                                                                         \
+  }                                                                           \
+
+#define generate_block_body_store(allocation, list)                           \
+  for(i = 0; i < 15; i++)                                                     \
+  {                                                                           \
+    if(((list) >> i) & 0x01)                                                  \
+    {                                                                         \
+      u32 block_reg = allocation[i];                                          \
+      if(block_reg != mem_reg)                                                \
+      {                                                                       \
+        write32(0xE4800004 | (reg_a0 << 16) | (block_reg << 12));             \
+      }                                                                       \
+      else                                                                    \
+      {                                                                       \
+        ARM_LDR_IMM(0, reg_a1, reg_base, (i * 4));                            \
+        write32(0xE4800004 | (reg_a0 << 16) | (reg_a1 << 12));                \
+      }                                                                       \
+    }                                                                         \
+  }                                                                           \
+
+/* ldr a0, [a0] */
+#define generate_block_body_load_pc()                                         \
+  write32(0xE5900000 | (reg_a0 << 16) | (reg_a0 << 12))                       \
+
 /* This function's okay because it's called from an ASM function that can
  * wrap it correctly.
  */
@@ -1367,10 +1457,15 @@ static void trace_instruction(u32 pc, u32 mode)
    math/logical tricks to avoid using USAT */
 
 #if __ARM_ARCH >= 6
+  /* An unaligned address rotates to a negative value, which USAT turns into
+     region 0 (BIOS): the ORR makes it -1 (slow path), as on ARMv5. (Otherwise
+     a misaligned load made by BIOS code, such as CpuSet given an odd source,
+     read the BIOS itself instead of rotating the word it points to.) */
   #define mem_calc_region(abits)                                              \
     if (abits) {                                                              \
-      ARM_MOV_REG_IMMSHIFT(0, reg_a2, reg_a0, ARMSHIFT_ROR, abits)            \
-      ARM_USAT_ASR(0, reg_a2, 4, reg_a2, 24-abits, ARMCOND_AL);               \
+      ARM_MOV_REG_IMMSHIFT(0, ARMREG_LR, reg_a0, ARMSHIFT_ROR, abits)         \
+      ARM_USAT_ASR(0, reg_a2, 4, ARMREG_LR, 24-abits, ARMCOND_AL);            \
+      ARM_ORR_REG_IMMSHIFT(0, reg_a2, reg_a2, ARMREG_LR, ARMSHIFT_ASR, 31);   \
     } else {                                                                  \
       ARM_USAT_ASR(0, reg_a2, 4, reg_a0, 24, ARMCOND_AL);                     \
     }
@@ -1386,35 +1481,19 @@ static void trace_instruction(u32 pc, u32 mode)
     ARM_ORR_REG_IMMSHIFT(0, reg_a2, reg_a2, ARMREG_LR, ARMSHIFT_ASR, 31);
 #endif
 
-/* Memory handlers return with "bx lr" (predictable) to the "b" that follows
-   the call, which skips over the u32 PC word that the slow paths read. */
-#define generate_skip_pc_word()                                               \
-  ARM_B(0, 0)                                                                 \
-
 #define generate_load_call_byte(tblnum)                                       \
   mem_calc_region(0);                                                         \
   generate_add_imm(reg_a2, (STORE_TBL_OFF + 68*tblnum + 4) >> 2, 0);          \
   ARM_LDR_REG_REG_SHIFT(0, reg_a2, reg_base, reg_a2, 0, 2);                   \
   ARM_BLX(0, reg_a2);                                                         \
-  generate_skip_pc_word()                                                     \
 
 #define generate_load_call_mbyte(tblnum, abits)                               \
   mem_calc_region(abits);                                                     \
   generate_add_imm(reg_a2, (STORE_TBL_OFF + 68*tblnum + 4) >> 2, 0);          \
   ARM_LDR_REG_REG_SHIFT(0, reg_a2, reg_base, reg_a2, 0, 2);                   \
   ARM_BLX(0, reg_a2);                                                         \
-  generate_skip_pc_word()                                                     \
 
-/* Store calls followed by a PC word */
 #define generate_store_call(tblnum)                                           \
-  mem_calc_region(0);                                                         \
-  generate_add_imm(reg_a2, (STORE_TBL_OFF + 68*tblnum + 4) >> 2, 0);          \
-  ARM_LDR_REG_REG_SHIFT(0, reg_a2, reg_base, reg_a2, 0, 2);                   \
-  ARM_BLX(0, reg_a2);                                                         \
-  generate_skip_pc_word()                                                     \
-
-/* "Safe" stores (used in STM sequences) have no PC word after the call */
-#define generate_store_call_nopc(tblnum)                                      \
   mem_calc_region(0);                                                         \
   generate_add_imm(reg_a2, (STORE_TBL_OFF + 68*tblnum + 4) >> 2, 0);          \
   ARM_LDR_REG_REG_SHIFT(0, reg_a2, reg_base, reg_a2, 0, 2);                   \
@@ -1424,7 +1503,7 @@ static void trace_instruction(u32 pc, u32 mode)
 #define generate_store_call_u8()        generate_store_call(0)
 #define generate_store_call_u16()       generate_store_call(1)
 #define generate_store_call_u32()       generate_store_call(2)
-#define generate_store_call_u32_safe()  generate_store_call_nopc(3)
+#define generate_store_call_u32_safe()  generate_store_call(3)
 #define generate_load_call_u8()         generate_load_call_byte(4)
 #define generate_load_call_s8()         generate_load_call_byte(5)
 #define generate_load_call_u16()        generate_load_call_mbyte(6, 1)
@@ -1555,12 +1634,18 @@ static void trace_instruction(u32 pc, u32 mode)
 
 #define arm_block_memory_load()                                               \
   generate_load_call_u32();                                                   \
-  write32((pc + 8));                                                          \
+  write32(pc);                                                                \
   arm_generate_store_reg(reg_rv, i)                                           \
 
 #define arm_block_memory_store()                                              \
   arm_generate_load_reg_pc(reg_a1, i, 8);                                     \
   generate_store_call_u32_safe()                                              \
+
+/* (see arm_block_memory_s) */
+#define arm_block_memory_user()                                               \
+  arm_load_imm_32bit(reg_a0, opcode);                                         \
+  arm_load_imm_32bit(reg_a1, pc);                                             \
+  generate_function_far_call(armfn_block_user)                                \
 
 #define arm_block_memory_final_load(writeback_type)                           \
   arm_block_memory_load()                                                     \
@@ -1615,50 +1700,56 @@ static void trace_instruction(u32 pc, u32 mode)
 
 #define arm_block_memory_writeback_pre_store(writeback_type)
 
-#define arm_block_fast_ok_load(s_bit)   (!arm_block_sbit_##s_bit)
-#define arm_block_fast_ok_store(s_bit)  (!arm_block_sbit_##s_bit && !(reg_list & 0x8000))
-#define arm_block_sbit_yes 1
-#define arm_block_sbit_no  0
-#define arm_block_is_store_store 1
-#define arm_block_is_store_load  0
+/* The S bit forms, a stored PC and a stored base register stay on the
+   word by word path. */
+#define arm_block_memory_fast_no_load()                                       \
+  (word_bit_count(reg_list) >= 2)                                             \
 
-/* Stores do the writeback after all the stores (see the slow path) */
-#define arm_block_fast_post_store(writeback_type)                             \
-  arm_block_memory_writeback_post_store(writeback_type)                       \
+#define arm_block_memory_fast_no_store()                                      \
+  ((word_bit_count(reg_list) >= 2) && !(reg_list & 0x8000) &&                 \
+   !((reg_list >> rn) & 0x01))                                                \
 
-#define arm_block_fast_post_load(writeback_type)                              \
+#define arm_block_memory_fast_yes_load()   0
+#define arm_block_memory_fast_yes_store()  0
+
+#define arm_block_memory_fast_load(writeback_type)                            \
+  generate_block_call(armfn_block_load, pc, (reg_list & 0x7FFF) |             \
+   ((reg_list & 0x8000) ? BLOCK_META_PC : 0) |                                \
+   (word_bit_count(reg_list) << 24));                                         \
+  generate_block_body_load(arm_register_allocation, reg_list);                \
+  if(reg_list & 0x8000)                                                       \
+  {                                                                           \
+    generate_block_body_load_pc();                                            \
+  }                                                                           \
+  generate_block_call_end()                                                   \
+
+#define arm_block_memory_fast_store(writeback_type)                           \
+  arm_block_memory_writeback_post_store(writeback_type);                      \
+  generate_block_call(armfn_block_store, (pc + 4), reg_list |                 \
+   (word_bit_count(reg_list) << 24));                                         \
+  generate_block_body_store(arm_register_allocation, reg_list);               \
+  generate_block_call_end()                                                   \
 
 #define arm_block_memory(access_type, offset_type, writeback_type, s_bit)     \
 {                                                                             \
   arm_decode_block_trans();                                                   \
   u32 offset = 0;                                                             \
   u32 i;                                                                      \
-  u8 *fast_fails[4];                                                          \
-  u32 fast_nfails = 0;                                                        \
-  u8 *fast_done = NULL;                                                       \
-  u8 fast_regs[16];                                                           \
-  u32 fast_n = 0;                                                             \
+  u8 *block_skip;                                                             \
                                                                               \
   arm_generate_load_reg(reg_s0, rn);                                          \
   arm_block_memory_offset_##offset_type();                                    \
   arm_block_memory_writeback_pre_##access_type(writeback_type);               \
+  if(arm_block_memory_fast_##s_bit##_##access_type())                         \
+  {                                                                           \
+    cycle_count += word_bit_count(reg_list);                                  \
+    ARM_BIC_REG_IMM(0, reg_a0, reg_s0, 0x03, 0);                              \
+    arm_block_memory_fast_##access_type(writeback_type);                      \
+  }                                                                           \
+  else                                                                        \
+  {                                                                           \
   ARM_BIC_REG_IMM(0, reg_s0, reg_s0, 0x03, 0);                                \
   arm_generate_store_reg(reg_s0, REG_SAVE);                                   \
-                                                                              \
-  for(i = 0; i < 16; i++)                                                     \
-    if((reg_list >> i) & 0x01)                                                \
-      fast_regs[fast_n++] = i;                                                \
-                                                                              \
-  if(fast_n && arm_block_fast_ok_##access_type(s_bit))                        \
-  {                                                                           \
-    fast_nfails = emit_blkmem_fast(&translation_ptr,                          \
-      arm_block_is_store_##access_type, arm_register_allocation,              \
-      fast_regs, fast_n, true, fast_fails);                                   \
-    arm_block_fast_post_##access_type(writeback_type);                        \
-    fast_done = translation_ptr;                                              \
-    ARM_B(0, 0);                                                              \
-    blkmem_fast_slow_entry(fast_fails, fast_nfails, true);                    \
-  }                                                                           \
                                                                               \
   for(i = 0; i < 16; i++)                                                     \
   {                                                                           \
@@ -1679,10 +1770,8 @@ static void trace_instruction(u32 pc, u32 mode)
       }                                                                       \
     }                                                                         \
   }                                                                           \
+  }                                                                           \
                                                                               \
-  /* Both paths join here (with the loaded PC in reg_a0 if any) */            \
-  if(fast_done)                                                               \
-    generate_branch_patch_unconditional(fast_done, translation_ptr);          \
   arm_block_memory_adjust_pc_##access_type();                                 \
 }                                                                             \
 
@@ -1692,7 +1781,7 @@ static void trace_instruction(u32 pc, u32 mode)
   cycle_count += 3;                                                           \
   arm_generate_load_reg(reg_a0, rn);                                          \
   generate_load_call_##type();                                                \
-  write32((pc + 8));                                                          \
+  write32(pc);                                                                \
   generate_mov(reg_a2, reg_rv);                                               \
   arm_generate_load_reg(reg_a0, rn);                                          \
   arm_generate_load_reg(reg_a1, rm);                                          \
@@ -1858,14 +1947,17 @@ static void trace_instruction(u32 pc, u32 mode)
   generate_load_pc(rgdst, (value));                                           \
   thumb_complete_store_reg(rgdst, reg_rd)
 
+/* Flags that are needed after the current instruction (see the Thumb
+   dead flag elimination pass) */
+#define thumb_flags_live_after()  ((flag_status >> 12) & 0x0F)
+
 /* Inline fast path for single loads/stores that hit IWRAM or EWRAM.
  * Address is in reg_a0 (and value in reg_a1 for stores). Checks the region
  * (and alignment, unaligned accesses are left to the handlers since they
  * have special semantics). Stores check the SMC tags before writing and
  * bail to the slow path (the regular handler) if there's code there.
- * Uses reg_a2 (saved flags, if keep_flags), reg_s0 and lr as temporaries.
- * Loads leave the result in reg_rv (reg_a0). Returns the failure branches
- * that must be patched to the slow path (see blkmem_fast_slow_entry). */
+ * Stores always preserve host CPSR flags so an early block exit on SMC,
+ * DMA, HALT or IRQ never saves clobbered comparison flags to REG_CPSR. */
 #define MEMFAST_8    0
 #define MEMFAST_16   1
 #define MEMFAST_32   2
@@ -1884,8 +1976,6 @@ static void emit_ram_access(u8 **tptr, u32 kind, bool store, u32 shift,
   u8 *translation_ptr = *tptr;
   u32 abits = kind & 3;
   bool sgn = (kind & MEMFAST_SGN) != 0;
-  /* Word and unsigned byte accesses can use a shifted register offset,
-     halfword and signed byte ones cannot (offset must be shifted down) */
   bool shifted = (abits == 2) || (abits == 0 && !sgn);
 
   ARM_MOV_REG_IMMSHIFT(0, ARMREG_LR, reg_a0, ARMSHIFT_LSL, shift);
@@ -1894,7 +1984,6 @@ static void emit_ram_access(u8 **tptr, u32 kind, bool store, u32 shift,
   }
 
   if (store) {
-    /* Check SMC tags first (same width as the access) */
     ARM_SUB_REG_IMM(0, reg_s0, reg_base, tag_imm8, tag_rot);
     if (abits == 2) {
       ARM_LDR_REG_REG_SHIFT(0, reg_s0, reg_s0, ARMREG_LR, ARMSHIFT_LSR, shift);
@@ -1931,9 +2020,6 @@ static void emit_ram_access(u8 **tptr, u32 kind, bool store, u32 shift,
   *tptr = translation_ptr;
 }
 
-/* Loads an I/O register below 0x10 (DISPCNT, DISPSTAT, VCOUNT...): these
- * are plain memory reads, like in ld_ioram. Address in reg_a0 (region 4,
- * aligned), result in reg_rv. Other registers branch to *io_slow. */
 static void emit_io_low_load(u8 **tptr, u32 kind, u8 **io_slow)
 {
   u8 *translation_ptr = *tptr;
@@ -1959,7 +2045,6 @@ static void emit_io_low_load(u8 **tptr, u32 kind, u8 **io_slow)
   *tptr = translation_ptr;
 }
 
-/* Emits the regular memory handler call (followed by its PC word) */
 static void emit_mem_handler_call(u8 **tptr, u32 kind, bool store, u32 pcword)
 {
   u8 *translation_ptr = *tptr;
@@ -1982,34 +2067,24 @@ static void emit_mem_handler_call(u8 **tptr, u32 kind, bool store, u32 pcword)
   *tptr = translation_ptr;
 }
 
-/* Single memory accesses: the IWRAM fast path is emitted inline (taking
- * about the same space as the regular handler call). Anything else jumps
- * to a "cold" stub emitted at the end of the block, which handles EWRAM
- * inline and otherwise calls the regular handler, then jumps back. This
- * keeps the hot code compact (instruction cache friendly).
- * Address in reg_a0 (and value in reg_a1 for stores), loads leave the
- * result in reg_rv. Uses reg_a2 (saved flags if keep_flags), reg_s0 and lr
- * as temporaries. */
 #ifndef MEMFAST_SINGLE
 #define MEMFAST_SINGLE 1
 #endif
 
 typedef struct {
-  u8 *to_ewram;     /* region != IWRAM branch */
-  u8 *to_slow;      /* IWRAM store with code (SMC) branch, or NULL */
-  u8 *ret;          /* Where to resume */
+  u8 *to_ewram;
+  u8 *to_slow;
+  u8 *ret;
   u32 pcword;
   u8 kind;
   u8 store;
   u8 keep_flags;
-  u8 io_first;      /* The low I/O registers are checked inline, not IWRAM */
+  u8 io_first;
 } cold_mem_type;
 
 #define MAX_COLD_STUBS      256
-/* Upper bound of the size of a cold stub, in bytes */
 #define COLD_STUB_MAX_SIZE  (56 * 4)
 static cold_mem_type cold_stubs[MAX_COLD_STUBS];
-/* Set if ROM pages can be unmapped (the ROM is swapped in on demand) */
 static bool rom_pages_can_miss = true;
 static u32 cold_stub_count = 0;
 
@@ -2037,7 +2112,6 @@ static void emit_mem_access_ex(u8 **tptr, u32 kind, bool store,
     ARM_MRS_CPSR(0, reg_a2);
   }
 
-  /* Region (and alignment check, misaligned bits end up in the MSBs) */
   if (abits) {
     ARM_MOV_REG_IMMSHIFT(0, reg_s0, reg_a0, ARMSHIFT_ROR, abits);
     ARM_MOV_REG_IMMSHIFT(0, reg_s0, reg_s0, ARMSHIFT_LSR, 24 - abits);
@@ -2051,7 +2125,6 @@ static void emit_mem_access_ex(u8 **tptr, u32 kind, bool store,
   if (io_first) {
     emit_io_low_load(&translation_ptr, kind, &cs->to_slow);
   } else {
-    /* IWRAM: tags at reg_base + IWRAM_OFF, data 0x8000 above */
     emit_ram_access(&translation_ptr, kind, store, 17,
                     0xA8, arm_imm_lsl_to_rot(12), 0xA, arm_imm_lsl_to_rot(16),
                     &cs->to_slow);
@@ -2069,7 +2142,6 @@ static void emit_mem_access(u8 **tptr, u32 kind, bool store, bool keep_flags,
   emit_mem_access_ex(tptr, kind, store, keep_flags, pcword, false);
 }
 
-/* Emits the pending cold stubs (at the end of the block) */
 static void emit_cold_stubs(u8 **tptr)
 {
   u8 *translation_ptr = *tptr;
@@ -2080,7 +2152,6 @@ static void emit_cold_stubs(u8 **tptr)
 
     generate_branch_patch_conditional(cs->to_ewram, translation_ptr);
     if (cs->io_first) {
-      /* IWRAM was not checked inline (loads only) */
       u8 *not_iwram, *unused;
       ARM_CMP_REG_IMM(0, reg_s0, 3, 0);
       not_iwram = translation_ptr;
@@ -2096,7 +2167,6 @@ static void emit_cold_stubs(u8 **tptr)
       generate_branch_patch_unconditional(back, cs->ret);
       generate_branch_patch_conditional(not_iwram, translation_ptr);
     }
-    /* EWRAM: data at reg_base + EWRAM_OFF, tags 0x40000 above */
     ARM_CMP_REG_IMM(0, reg_s0, 2, 0);
     to_slow_region = translation_ptr;
     ARM_B_COND(0, ARMCOND_NE, 0);
@@ -2112,8 +2182,6 @@ static void emit_cold_stubs(u8 **tptr)
 
     generate_branch_patch_conditional(to_slow_region, translation_ptr);
     if (!cs->store) {
-      /* Loads from mapped ROM (regions 8 to 0xC), using the read map like
-         the regular handler does. Unmapped pages take the slow path. */
       u32 abits = cs->kind & 3;
       bool sgn = (cs->kind & MEMFAST_SGN) != 0;
       bool shifted = (abits == 2) || (abits == 0 && !sgn);
@@ -2154,8 +2222,6 @@ static void emit_cold_stubs(u8 **tptr)
       generate_branch_patch_unconditional(back, cs->ret);
       generate_branch_patch_conditional(not_rom, translation_ptr);
       if (!cs->io_first) {
-        /* I/O registers below 0x10 (DISPCNT, DISPSTAT, VCOUNT...) are plain
-           memory reads, like in ld_ioram */
         u8 *not_io, *io_slow;
         ARM_CMP_REG_IMM(0, reg_s0, 4, 0);
         not_io = translation_ptr;
@@ -2175,7 +2241,6 @@ static void emit_cold_stubs(u8 **tptr)
       }
     }
 
-    /* Slow path: the regular memory handler */
     if (cs->to_slow) {
       generate_branch_patch_conditional(cs->to_slow, translation_ptr);
     }
@@ -2185,14 +2250,12 @@ static void emit_cold_stubs(u8 **tptr)
     if (cs->keep_flags) {
       ARM_MSR_REG(0, ARM_PSR_F, reg_a2, ARM_CPSR);
     }
-    /* The handler returns to the branch back, which also takes the place
-       of the branch that skips the PC word */
+    /* Handlers read [lr] for pcword and return via add pc, lr, #4 right
+       to the unconditional branch back to cs->ret. */
     emit_mem_handler_call(&translation_ptr, cs->kind, cs->store, cs->pcword);
-    translation_ptr -= 8;
     back = translation_ptr;
     ARM_B(0, 0);
     generate_branch_patch_unconditional(back, cs->ret);
-    write32(cs->pcword);
   }
   cold_stub_count = 0;
   *tptr = translation_ptr;
@@ -2215,7 +2278,7 @@ static void emit_cold_stubs(u8 **tptr)
   cycle_count++;                                                              \
   thumb_generate_load_reg(reg_a1, _rd);                                       \
   emit_mem_access(&translation_ptr, memfast_kind_##mem_type, true,            \
-                  thumb_flags_live_after() != 0, (pc + 2));                   \
+                  true, (pc + 2));                                            \
 }                                                                             \
 
 #define thumb_access_memory_generate_address_pc_relative(offset, _rb, _ro)    \
@@ -2243,11 +2306,6 @@ static void emit_cold_stubs(u8 **tptr)
 }                                                                             \
 
 /* TODO: Make these use cached registers. Implement iwram_stack_optimize. */
-
-/* Flags that are needed after the current instruction (see the Thumb
-   dead flag elimination pass) */
-#define thumb_flags_live_after()  ((flag_status >> 12) & 0x0F)
-
 
 #define thumb_block_address_preadjust_down()                                  \
   generate_sub_imm(reg_s0, (bit_count[reg_list] * 4), 0)                      \
@@ -2282,7 +2340,7 @@ static void emit_cold_stubs(u8 **tptr)
   thumb_generate_load_reg(reg_s0, REG_SAVE);                                  \
   generate_add_reg_reg_imm(reg_a0, reg_s0, (bit_count[reg_list] * 4), 0);     \
   generate_load_call_u32();                                                   \
-  write32((pc + 4));                                                          \
+  write32(pc);                                                                \
   generate_indirect_branch_cycle_update(thumb)                                \
 
 #define thumb_block_memory_extra_push_lr(base_reg)                            \
@@ -2293,7 +2351,7 @@ static void emit_cold_stubs(u8 **tptr)
 
 #define thumb_block_memory_load()                                             \
   generate_load_call_u32();                                                   \
-  write32((pc + 4));                                                          \
+  write32(pc);                                                                \
   thumb_generate_store_reg(reg_rv, i)                                         \
 
 #define thumb_block_memory_store()                                            \
@@ -2323,213 +2381,68 @@ static void emit_cold_stubs(u8 **tptr)
 #define thumb_block_memory_final_pop_pc(access_type)                          \
   thumb_block_memory_##access_type()                                          \
 
-/* Fast path for block transfers (LDM/STM, PUSH/POP) that fully hit IWRAM or
- * EWRAM, which is the common case (stack accesses). It checks that the whole
- * transfer lies within one 32KB page of IWRAM/EWRAM and, for stores, that no
- * translated code lives there (SMC tags are zero). If any check fails it
- * branches to the regular (slow) path, which is emitted right after by the
- * caller and is left untouched. The slow path must start by restoring the
- * guest flags (see blkmem_fast_slow_entry) if keep_flags is set.
- *
- * Input: reg_s0 holds the (word aligned) start address, regs[] lists the
- * guest registers in ascending address order. Uses r0, r1, r2 (saved flags),
- * r9 and lr as temporaries. On success, host flags are restored and loaded
- * registers written. Returns the number of branches stored in fails[].
- */
-static u32 emit_blkmem_fast(u8 **tptr, bool store, const u32 *ralloc,
-                            const u8 *regs, u32 n, bool keep_flags,
-                            u8 **fails)
-{
-  u8 *translation_ptr = *tptr;
-  u8 *to_ewram, *to_common, *to_other, *to_access;
-  u32 k, nfails = 0;
+/* Words moved besides the register list: the LR of a PUSH, the PC of a
+   POP */
+#define thumb_block_memory_extra_words_no       0
+#define thumb_block_memory_extra_words_up       0
+#define thumb_block_memory_extra_words_down     0
+#define thumb_block_memory_extra_words_push_lr  1
+#define thumb_block_memory_extra_words_pop_pc   1
 
-  if (keep_flags) {
-    ARM_MRS_CPSR(0, reg_a2);
-  }
-
-  /* First and last word must be in the same 32KB page */
-  ARM_MOV_REG_IMMSHIFT(0, reg_a0, reg_s0, ARMSHIFT_LSR, 15);
-  ARM_ADD_REG_IMM(0, reg_a1, reg_s0, (n * 4 - 4), 0);
-  ARM_CMP_REG_IMMSHIFT(0, reg_a0, reg_a1, ARMSHIFT_LSR, 15);
-  fails[nfails++] = translation_ptr;
-  ARM_B_COND(0, ARMCOND_NE, 0);
-
-  ARM_MOV_REG_IMMSHIFT(0, reg_a1, reg_s0, ARMSHIFT_LSR, 24);
-  ARM_CMP_REG_IMM(0, reg_a1, 3, 0);
-  to_ewram = translation_ptr;
-  ARM_B_COND(0, ARMCOND_NE, 0);
-
-  /* IWRAM: data at reg_base + IWRAM_OFF + 0x8000, tags 0x8000 below */
-  ARM_MOV_REG_IMMSHIFT(0, reg_a0, reg_s0, ARMSHIFT_LSL, 17);
-  ARM_SUB_REG_IMM(0, reg_a1, reg_base, 0xA, arm_imm_lsl_to_rot(16));
-  ARM_ADD_REG_IMMSHIFT(0, reg_a0, reg_a1, reg_a0, ARMSHIFT_LSR, 17);
-  if (store) {
-    ARM_SUB_REG_IMM(0, reg_s0, reg_a0, 0x8, arm_imm_lsl_to_rot(12));
-  }
-  to_common = translation_ptr;
-  ARM_B(0, 0);
-
-  /* Neither IWRAM nor EWRAM (reached from the EWRAM check below) */
-  to_other = translation_ptr;
-  if (store) {
-    /* VRAM: data at reg_base + VRAM_OFF, 96KB with the last 32KB mirrored.
-       No tags to check (all words are in the same 32KB page). */
-    ARM_CMP_REG_IMM(0, reg_a1, 6, 0);
-    fails[nfails++] = translation_ptr;
-    ARM_B_COND(0, ARMCOND_NE, 0);
-    ARM_MOV_REG_IMMSHIFT(0, reg_a0, reg_s0, ARMSHIFT_LSL, 15);
-    ARM_MOV_REG_IMMSHIFT(0, reg_a0, reg_a0, ARMSHIFT_LSR, 15);
-    ARM_CMP_REG_IMM(0, reg_a0, 0x18, arm_imm_lsl_to_rot(12));
-    ARM_SUB_REG_IMM_COND(0, reg_a0, reg_a0, 0x8, arm_imm_lsl_to_rot(12),
-                         ARMCOND_CS);
-    ARM_SUB_REG_IMM(0, ARMREG_LR, reg_base, 0x98, arm_imm_lsl_to_rot(12));
-    ARM_ADD_REG_REG(0, reg_a0, reg_a0, ARMREG_LR);
-  } else {
-    /* VRAM and ROM (regions 6 and 8 to 0xC): use the read map, like the
-       regular handlers do. Unmapped pages take the slow path. */
-    u8 *is_vram;
-    ARM_CMP_REG_IMM(0, reg_a1, 6, 0);
-    is_vram = translation_ptr;
-    ARM_B_COND(0, ARMCOND_EQ, 0);
-    ARM_SUB_REG_IMM(0, ARMREG_LR, reg_a1, 8, 0);
-    ARM_CMP_REG_IMM(0, ARMREG_LR, 4, 0);
-    fails[nfails++] = translation_ptr;
-    ARM_B_COND(0, ARMCOND_HI, 0);
-    generate_branch_patch_conditional(is_vram, translation_ptr);
-    ARM_MOV_REG_IMMSHIFT(0, reg_a0, reg_s0, ARMSHIFT_LSR, 15);
-    ARM_ADD_REG_IMM(0, reg_a1, reg_base, 0xD, arm_imm_lsl_to_rot(8));
-    ARM_LDR_REG_REG_SHIFT(0, reg_a1, reg_a1, reg_a0, ARMSHIFT_LSL, 2);
-    ARM_CMP_REG_IMM(0, reg_a1, 0, 0);
-    fails[nfails++] = translation_ptr;
-    ARM_B_COND(0, ARMCOND_EQ, 0);
-    ARM_MOV_REG_IMMSHIFT(0, reg_a0, reg_s0, ARMSHIFT_LSL, 17);
-    ARM_ADD_REG_IMMSHIFT(0, reg_a0, reg_a1, reg_a0, ARMSHIFT_LSR, 17);
-  }
-  to_access = translation_ptr;
-  ARM_B(0, 0);
-
-  /* EWRAM: data at reg_base + EWRAM_OFF, tags 0x40000 above */
-  generate_branch_patch_conditional(to_ewram, translation_ptr);
-  ARM_CMP_REG_IMM(0, reg_a1, 2, 0);
-  to_ewram = translation_ptr;
-  ARM_B_COND(0, ARMCOND_NE, 0);
-  generate_branch_patch_conditional(to_ewram, to_other);
-  ARM_MOV_REG_IMMSHIFT(0, reg_a0, reg_s0, ARMSHIFT_LSL, 14);
-  ARM_SUB_REG_IMM(0, reg_a1, reg_base, 0x8, arm_imm_lsl_to_rot(16));
-  ARM_ADD_REG_IMMSHIFT(0, reg_a0, reg_a1, reg_a0, ARMSHIFT_LSR, 14);
-  if (store) {
-    ARM_ADD_REG_IMM(0, reg_s0, reg_a0, 0x4, arm_imm_lsl_to_rot(16));
-  }
-  generate_branch_patch_unconditional(to_common, translation_ptr);
-
-  if (store) {
-    /* Any code in the destination? Let the slow path deal with it */
-    ARM_LDR_IMM(0, reg_a1, reg_s0, 0);
-    for (k = 1; k < n; k++) {
-      ARM_LDR_IMM(0, ARMREG_LR, reg_s0, k * 4);
-      ARM_ORR_REG_REG(0, reg_a1, reg_a1, ARMREG_LR);
-    }
-    ARM_CMP_REG_IMM(0, reg_a1, 0, 0);
-    fails[nfails++] = translation_ptr;
-    ARM_B_COND(0, ARMCOND_NE, 0);
-
-    generate_branch_patch_unconditional(to_access, translation_ptr);
-    for (k = 0; k < n; k++) {
-      u32 hreg = ralloc[regs[k]];
-      if (hreg != mem_reg) {
-        ARM_STR_IMM(0, hreg, reg_a0, k * 4);
-      } else {
-        ARM_LDR_IMM(0, reg_a1, reg_base, regs[k] * 4);
-        ARM_STR_IMM(0, reg_a1, reg_a0, k * 4);
-      }
-    }
-  } else {
-    generate_branch_patch_unconditional(to_access, translation_ptr);
-    for (k = 0; k < n; k++) {
-      u32 hreg = ralloc[regs[k]];
-      if (hreg != mem_reg) {
-        /* Note that PC (if present, it's the last one) maps to reg_a0 */
-        ARM_LDR_IMM(0, hreg, reg_a0, k * 4);
-      } else {
-        ARM_LDR_IMM(0, reg_a1, reg_a0, k * 4);
-        ARM_STR_IMM(0, reg_a1, reg_base, regs[k] * 4);
-      }
-    }
-  }
-
-  if (keep_flags) {
-    ARM_MSR_REG(0, ARM_PSR_F, reg_a2, ARM_CPSR);
-  }
-
-  *tptr = translation_ptr;
-  return nfails;
-}
-
-/* Patches the fast path failure branches to point here and restores flags */
-#define blkmem_fast_slow_entry(fails, nfails, keep_flags)                     \
-{                                                                             \
-  u32 __f;                                                                    \
-  for (__f = 0; __f < nfails; __f++)                                          \
-    generate_branch_patch_conditional(fails[__f], translation_ptr);           \
-  if (keep_flags) {                                                           \
-    ARM_MSR_REG(0, ARM_PSR_F, reg_a2, ARM_CPSR);                              \
+#define thumb_block_memory_fast_load(post_op)                                 \
+  generate_block_call(armfn_block_load, pc, reg_list |                        \
+   (thumb_block_memory_extra_words_##post_op ? BLOCK_META_PC : 0) |           \
+   (block_words << 24));                                                      \
+  generate_block_body_load(thumb_register_allocation, reg_list);              \
+  if(thumb_block_memory_extra_words_##post_op)                                \
+  {                                                                           \
+    generate_block_body_load_pc();                                            \
   }                                                                           \
-}                                                                             \
+  generate_block_call_end();                                                  \
+  if(thumb_block_memory_extra_words_##post_op)                                \
+  {                                                                           \
+    generate_indirect_branch_cycle_update(thumb);                             \
+  }                                                                           \
 
-
-#define thumb_block_extra_reg_no      0
-#define thumb_block_extra_reg_up      0
-#define thumb_block_extra_reg_down    0
-#define thumb_block_extra_reg_push_lr REG_LR
-#define thumb_block_extra_reg_pop_pc  REG_PC
-
-
-#define thumb_block_fast_exit_no()      { fast_done = translation_ptr; ARM_B(0, 0); }
-#define thumb_block_fast_exit_up()      { fast_done = translation_ptr; ARM_B(0, 0); }
-#define thumb_block_fast_exit_down()    { fast_done = translation_ptr; ARM_B(0, 0); }
-#define thumb_block_fast_exit_push_lr() { fast_done = translation_ptr; ARM_B(0, 0); }
-#define thumb_block_fast_exit_pop_pc()                                        \
-{                                                                             \
-  /* PC was loaded into reg_a0, emit the same exit as the slow path */        \
-  u32 __saved_cc = cycle_count;                                               \
-  cycle_count += bit_count[reg_list];                                         \
-  generate_indirect_branch_cycle_update(thumb);                               \
-  cycle_count = __saved_cc;                                                   \
-}                                                                             \
+/* A PUSH with the LR has no store that checks for code */
+#define thumb_block_memory_fast_store(post_op)                                \
+  if(thumb_block_memory_extra_words_##post_op)                                \
+  {                                                                           \
+    generate_block_call(armfn_block_store_safe, (pc + 2), reg_list |          \
+     (1 << REG_LR) | (block_words << 24));                                    \
+    generate_block_body_store(thumb_register_allocation,                      \
+     (reg_list | (1 << REG_LR)));                                             \
+  }                                                                           \
+  else                                                                        \
+  {                                                                           \
+    generate_block_call(armfn_block_store, (pc + 2), reg_list |               \
+     (block_words << 24));                                                    \
+    generate_block_body_store(thumb_register_allocation, reg_list);           \
+  }                                                                           \
+  generate_block_call_end()                                                   \
 
 #define thumb_block_memory(access_type, pre_op, post_op, base_reg)            \
 {                                                                             \
   thumb_decode_rlist();                                                       \
   u32 i;                                                                      \
   u32 offset = 0;                                                             \
-  u8 *fast_fails[4];                                                          \
-  u32 fast_nfails = 0;                                                        \
-  u8 *fast_done = NULL;                                                       \
-  u8 fast_regs[9];                                                            \
-  u32 fast_n = 0;                                                             \
-  bool fast_flags = thumb_flags_live_after() != 0;                            \
+  u32 block_words = bit_count[reg_list] +                                     \
+   thumb_block_memory_extra_words_##post_op;                                  \
+  u8 *block_skip;                                                             \
                                                                               \
   thumb_generate_load_reg(reg_s0, base_reg);                                  \
   ARM_BIC_REG_IMM(0, reg_s0, reg_s0, 0x03, 0);                                \
   thumb_block_address_preadjust_##pre_op();                                   \
   thumb_block_address_postadjust_##post_op(base_reg);                         \
-  thumb_generate_store_reg(reg_s0, REG_SAVE);                                 \
-                                                                              \
-  for(i = 0; i < 8; i++)                                                      \
-    if((reg_list >> i) & 0x01)                                                \
-      fast_regs[fast_n++] = i;                                                \
-  if(thumb_block_extra_reg_##post_op)                                         \
-    fast_regs[fast_n++] = thumb_block_extra_reg_##post_op;                    \
-                                                                              \
-  if(fast_n)                                                                  \
+  if(block_words >= 2)                                                        \
   {                                                                           \
-    fast_nfails = emit_blkmem_fast(&translation_ptr,                          \
-      thumb_block_is_store_##access_type, thumb_register_allocation,          \
-      fast_regs, fast_n, fast_flags, fast_fails);                             \
-    thumb_block_fast_exit_##post_op();                                        \
-    blkmem_fast_slow_entry(fast_fails, fast_nfails, fast_flags);              \
+    cycle_count += bit_count[reg_list];                                       \
+    generate_mov(reg_a0, reg_s0);                                             \
+    thumb_block_memory_fast_##access_type(post_op);                           \
   }                                                                           \
+  else                                                                        \
+  {                                                                           \
+  thumb_generate_store_reg(reg_s0, REG_SAVE);                                 \
                                                                               \
   for(i = 0; i < 8; i++)                                                      \
   {                                                                           \
@@ -2552,30 +2465,17 @@ static u32 emit_blkmem_fast(u8 **tptr, bool store, const u32 *ralloc,
   }                                                                           \
                                                                               \
   thumb_block_memory_extra_##post_op();                                       \
-  if(fast_done)                                                               \
-    generate_branch_patch_unconditional(fast_done, translation_ptr);          \
+  }                                                                           \
 }                                                                             \
 
-#define thumb_block_is_store_store 1
-#define thumb_block_is_store_load  0
-
-/* The cycle update is done on both paths: folded into the cycle check if
-   the branch is taken, as a plain add otherwise. */
 #define thumb_conditional_branch(condition)                                   \
 {                                                                             \
-  u32 cond_cycles = cycle_count;                                              \
-  if(pc == idle_loop_target_pc)                                               \
-  {                                                                           \
-    generate_cycle_update();                                                  \
-    cond_cycles = 0;                                                          \
-  }                                                                           \
+  generate_cycle_update();                                                    \
   generate_branch_filler(condition_opposite_##condition, backpatch_address);  \
   generate_branch_no_cycle_update(                                            \
    block_exits[block_exit_position].branch_source,                            \
    block_exits[block_exit_position].branch_target, thumb);                    \
   generate_branch_patch_conditional(backpatch_address, translation_ptr);      \
-  cycle_count = cond_cycles;                                                  \
-  generate_cycle_update();                                                    \
   block_exit_position++;                                                      \
 }                                                                             \
 
@@ -2748,6 +2648,10 @@ void init_emitter(bool must_swap) {
   reg[REG_USERDEF + armfn_gbaup_idle_thumb] = (u32)arm_update_gba_idle_thumb;
   reg[REG_USERDEF + armfn_gbaup_arm]   = (u32)arm_update_gba_arm;
   reg[REG_USERDEF + armfn_gbaup_thumb] = (u32)arm_update_gba_thumb;
+  reg[REG_USERDEF + armfn_block_user] = (u32)arm_execute_block_user;
+  reg[REG_USERDEF + armfn_block_load] = (u32)arm_block_load;
+  reg[REG_USERDEF + armfn_block_store] = (u32)arm_block_store;
+  reg[REG_USERDEF + armfn_block_store_safe] = (u32)arm_block_store_safe;
   reg[REG_USERDEF + armfn_swi_arm]   = (u32)execute_swi_arm;
   reg[REG_USERDEF + armfn_swi_thumb] = (u32)execute_swi_thumb;
   reg[REG_USERDEF + armfn_cheat_arm]   = (u32)arm_cheat_hook;

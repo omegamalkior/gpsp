@@ -57,6 +57,18 @@ u8 *ram_translation_ptr = ram_translation_cache;
 
 #define RAM_CACHE_START_OFFSET 16
 
+/* Indirect branch target cache of the stubs: no entry may outlive the
+   translated code it points to. Entries are {key, host address}. */
+#if defined(ARM_ARCH) || defined(ARM64_ARCH) || defined(X86_ARCH)
+extern u8 *ibtc_table[1024 * 2];
+#define ibtc_clear() memset(ibtc_table, 0, sizeof(ibtc_table))
+#elif defined(MIPS_ARCH)
+extern u32 ibtc_table[1024 * 2];
+#define ibtc_clear() memset(ibtc_table, 0, sizeof(ibtc_table))
+#else
+#define ibtc_clear()
+#endif
+
 u32 iwram_code_min = ~0U;
 u32 iwram_code_max =  0U;
 u32 ewram_code_min = ~0U;
@@ -214,6 +226,37 @@ typedef struct
 #define thumb_decode_branch()                                                 \
   u32 offset = opcode & 0x07FF                                                \
 
+/* In a data processing instruction shifted by a register, the PC reads as
+   the instruction's address + 12 (the register read takes an extra cycle);
+   otherwise as its address + 8. */
+#define arm_data_proc_rn_pc()                                                 \
+  ((((opcode) & 0x02000010) == 0x10) ? 12 : 8)
+
+/* A TST, TEQ, CMP or CMN with Rd = PC (the ARMv3 "P" forms, such as
+   cmp pc, pc, r0) also copies the SPSR into the CPSR, as a data processing
+   instruction with S set that writes the PC does; it carries on with the
+   next instruction (no pipeline flush). */
+#define arm_test_spsr_restore_check()                                         \
+  if(((opcode >> 12) & 0x0F) == REG_PC)                                       \
+  {                                                                           \
+    arm_test_spsr_restore();                                                  \
+  }                                                                           \
+
+/* An LDM/STM with the S bit transfers the user mode registers (unless it is
+   an LDM with the PC, which restores the CPSR instead): the emitters hand
+   those to execute_arm_block_user, which banks the registers as the
+   interpreter does. They only appear in exception handlers. */
+#define arm_block_memory_s(access_type, offset_type, writeback_type)          \
+  if(!(opcode & 0x00100000) || !(opcode & 0x8000))                            \
+  {                                                                           \
+    cycle_count += 1 + bit_count[opcode & 0xFF] + bit_count[(opcode >> 8) & 0xFF]; \
+    arm_block_memory_user();                                                  \
+  }                                                                           \
+  else                                                                        \
+  {                                                                           \
+    arm_block_memory(access_type, offset_type, writeback_type, yes);          \
+  }                                                                           \
+
 /* Include the right emitter headers */
 #if defined(MIPS_ARCH)
   #include "mips/mips_emit.h"
@@ -313,6 +356,7 @@ void translate_icache_sync() {
       arm_conditional_block_header();                                         \
     }                                                                         \
   }                                                                           \
+  condition &= 0x0F;                                                          \
   emit_trace_arm_instruction(pc);                                             \
                                                                               \
   switch((opcode >> 20) & 0xFF)                                               \
@@ -781,6 +825,7 @@ void translate_icache_sync() {
       {                                                                       \
         /* TST rd, rn, reg_op */                                              \
         arm_data_proc_test(tst, reg_flags);                                   \
+        arm_test_spsr_restore_check();                                        \
       }                                                                       \
       break;                                                                  \
                                                                               \
@@ -830,6 +875,7 @@ void translate_icache_sync() {
       {                                                                       \
         /* TEQ rd, rn, reg_op */                                              \
         arm_data_proc_test(teq, reg_flags);                                   \
+        arm_test_spsr_restore_check();                                        \
       }                                                                       \
       break;                                                                  \
                                                                               \
@@ -879,6 +925,7 @@ void translate_icache_sync() {
       {                                                                       \
         /* CMP rn, reg_op */                                                  \
         arm_data_proc_test(cmp, reg);                                         \
+        arm_test_spsr_restore_check();                                        \
       }                                                                       \
       break;                                                                  \
                                                                               \
@@ -920,6 +967,7 @@ void translate_icache_sync() {
       {                                                                       \
         /* CMN rd, rn, reg_op */                                              \
         arm_data_proc_test(cmn, reg);                                         \
+        arm_test_spsr_restore_check();                                        \
       }                                                                       \
       break;                                                                  \
                                                                               \
@@ -1169,7 +1217,8 @@ void translate_icache_sync() {
                                                                               \
     case 0x30 ... 0x31:                                                       \
       /* TST rn, imm */                                                       \
-      arm_data_proc_test(tst, imm);                                           \
+      arm_data_proc_test(tst, imm_flags);  /* C from the rotation */          \
+      arm_test_spsr_restore_check();                                          \
       break;                                                                  \
                                                                               \
     case 0x32:                                                                \
@@ -1179,12 +1228,14 @@ void translate_icache_sync() {
                                                                               \
     case 0x33:                                                                \
       /* TEQ rn, imm */                                                       \
-      arm_data_proc_test(teq, imm);                                           \
+      arm_data_proc_test(teq, imm_flags);  /* C from the rotation */          \
+      arm_test_spsr_restore_check();                                          \
       break;                                                                  \
                                                                               \
     case 0x34 ... 0x35:                                                       \
       /* CMP rn, imm */                                                       \
       arm_data_proc_test(cmp, imm);                                           \
+      arm_test_spsr_restore_check();                                          \
       break;                                                                  \
                                                                               \
     case 0x36:                                                                \
@@ -1195,6 +1246,7 @@ void translate_icache_sync() {
     case 0x37:                                                                \
       /* CMN rn, imm */                                                       \
       arm_data_proc_test(cmn, imm);                                           \
+      arm_test_spsr_restore_check();                                          \
       break;                                                                  \
                                                                               \
     case 0x38:                                                                \
@@ -1579,22 +1631,22 @@ void translate_icache_sync() {
                                                                               \
     case 0x84:                                                                \
       /* STMDA rn, rlist^ */                                                  \
-      arm_block_memory(store, down_a, no, yes);                               \
+      arm_block_memory_s(store, down_a, no);                                  \
       break;                                                                  \
                                                                               \
     case 0x85:                                                                \
       /* LDMDA rn, rlist^ */                                                  \
-      arm_block_memory(load, down_a, no, yes);                                \
+      arm_block_memory_s(load, down_a, no);                                   \
       break;                                                                  \
                                                                               \
     case 0x86:                                                                \
       /* STMDA rn!, rlist^ */                                                 \
-      arm_block_memory(store, down_a, down, yes);                             \
+      arm_block_memory_s(store, down_a, down);                                \
       break;                                                                  \
                                                                               \
     case 0x87:                                                                \
       /* LDMDA rn!, rlist^ */                                                 \
-      arm_block_memory(load, down_a, down, yes);                              \
+      arm_block_memory_s(load, down_a, down);                                 \
       break;                                                                  \
                                                                               \
     case 0x88:                                                                \
@@ -1619,22 +1671,22 @@ void translate_icache_sync() {
                                                                               \
     case 0x8C:                                                                \
       /* STMIA rn, rlist^ */                                                  \
-      arm_block_memory(store, no, no, yes);                                   \
+      arm_block_memory_s(store, no, no);                                      \
       break;                                                                  \
                                                                               \
     case 0x8D:                                                                \
       /* LDMIA rn, rlist^ */                                                  \
-      arm_block_memory(load, no, no, yes);                                    \
+      arm_block_memory_s(load, no, no);                                       \
       break;                                                                  \
                                                                               \
     case 0x8E:                                                                \
       /* STMIA rn!, rlist^ */                                                 \
-      arm_block_memory(store, no, up, yes);                                   \
+      arm_block_memory_s(store, no, up);                                      \
       break;                                                                  \
                                                                               \
     case 0x8F:                                                                \
       /* LDMIA rn!, rlist^ */                                                 \
-      arm_block_memory(load, no, up, yes);                                    \
+      arm_block_memory_s(load, no, up);                                       \
       break;                                                                  \
                                                                               \
     case 0x90:                                                                \
@@ -1659,22 +1711,22 @@ void translate_icache_sync() {
                                                                               \
     case 0x94:                                                                \
       /* STMDB rn, rlist^ */                                                  \
-      arm_block_memory(store, down_b, no, yes);                               \
+      arm_block_memory_s(store, down_b, no);                                  \
       break;                                                                  \
                                                                               \
     case 0x95:                                                                \
       /* LDMDB rn, rlist^ */                                                  \
-      arm_block_memory(load, down_b, no, yes);                                \
+      arm_block_memory_s(load, down_b, no);                                   \
       break;                                                                  \
                                                                               \
     case 0x96:                                                                \
       /* STMDB rn!, rlist^ */                                                 \
-      arm_block_memory(store, down_b, down, yes);                             \
+      arm_block_memory_s(store, down_b, down);                                \
       break;                                                                  \
                                                                               \
     case 0x97:                                                                \
       /* LDMDB rn!, rlist^ */                                                 \
-      arm_block_memory(load, down_b, down, yes);                              \
+      arm_block_memory_s(load, down_b, down);                                 \
       break;                                                                  \
                                                                               \
     case 0x98:                                                                \
@@ -1699,22 +1751,22 @@ void translate_icache_sync() {
                                                                               \
     case 0x9C:                                                                \
       /* STMIB rn, rlist^ */                                                  \
-      arm_block_memory(store, up, no, yes);                                   \
+      arm_block_memory_s(store, up, no);                                      \
       break;                                                                  \
                                                                               \
     case 0x9D:                                                                \
       /* LDMIB rn, rlist^ */                                                  \
-      arm_block_memory(load, up, no, yes);                                    \
+      arm_block_memory_s(load, up, no);                                       \
       break;                                                                  \
                                                                               \
     case 0x9E:                                                                \
       /* STMIB rn!, rlist^ */                                                 \
-      arm_block_memory(store, up, up, yes);                                   \
+      arm_block_memory_s(store, up, up);                                      \
       break;                                                                  \
                                                                               \
     case 0x9F:                                                                \
       /* LDMIB rn!, rlist^ */                                                 \
-      arm_block_memory(load, up, up, yes);                                    \
+      arm_block_memory_s(load, up, up);                                       \
       break;                                                                  \
                                                                               \
     case 0xA0 ... 0xAF:                                                       \
@@ -2462,7 +2514,10 @@ void translate_icache_sync() {
                                                                               \
     /* TST, NEG, CMP, CMN */                                                  \
     case 0x42:                                                                \
-      thumb_flag_modifies_all();                                              \
+      if ((opcode & 0x00C0) == 0) /* TST preserves C and V */                 \
+        thumb_flag_modifies_zn();                                             \
+      else                                                                    \
+        thumb_flag_modifies_all();                                            \
       break;                                                                  \
                                                                               \
     /* ORR, MUL, BIC, MVN */                                                  \
@@ -2475,9 +2530,23 @@ void translate_icache_sync() {
       thumb_flag_modifies_all();                                              \
       break;                                                                  \
                                                                               \
-    /* mov might change PC (fall through if so) */                            \
+    /* Stores can leave the translated block for DMA, HALT or an IRQ. */      \
+    case 0x50 ... 0x51: /* STR register offset */                             \
+    case 0x52 ... 0x53: /* STRH register offset */                            \
+    case 0x54 ... 0x55: /* STRB register offset */                            \
+    case 0x60 ... 0x67: /* STR immediate */                                   \
+    case 0x70 ... 0x77: /* STRB immediate */                                  \
+    case 0x80 ... 0x87: /* STRH immediate */                                  \
+    case 0x90 ... 0x97: /* STR SP-relative */                                 \
+    case 0xB4 ... 0xB5: /* PUSH */                                            \
+    case 0xC0 ... 0xC7: /* STMIA */                                           \
+      thumb_flag_requires_all();                                              \
+      break;                                                                  \
+                                                                              \
+    /* High-register ADD/MOV can exit if the destination is PC. */            \
+    case 0x44:                                                                \
     case 0x46:                                                                \
-      if((opcode & 0xFF87) != 0x4687)                                         \
+      if ((opcode & 0x0087) != 0x0087)                                        \
         break;                                                                \
                                                                               \
     /* branches (can change PC) */                                            \
@@ -2741,20 +2810,6 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
 
 block_lookup_translate_builder(arm);
 block_lookup_translate_builder(thumb);
-
-u8 function_cc *block_lookup_address_dual(u32 pc)
-{
-  u32 thumb = pc & 0x01;
-  if(thumb) {
-    pc &= ~1;
-    reg[REG_CPSR] |= 0x20;
-    return block_lookup_address_thumb(pc);
-  } else {
-    pc = (pc + 2) & ~0x03;
-    reg[REG_CPSR] &= ~0x20;
-    return block_lookup_address_arm(pc);
-  }
-}
 
 u8 function_cc *block_lookup_address_arm(u32 pc)
 {
@@ -3456,20 +3511,6 @@ void init_bios_hooks(void)
   rom_cache_watermark = (u32)(rom_translation_ptr - rom_translation_cache);
 }
 
-#if defined(ARM_ARCH)
-/* Indirect branch target cache, used by the ARM stubs (see arm_stub.S).
-   Pairs of {key, host address}; a zero key never matches. It must be
-   cleared whenever translated code is discarded. */
-#define IBTC_ENTRIES 1024
-u32 ibtc_table[IBTC_ENTRIES * 2] __attribute__((aligned(64)));
-static void ibtc_clear(void)
-{
-  memset(ibtc_table, 0, sizeof(ibtc_table));
-}
-#else
-static void ibtc_clear(void) {}
-#endif
-
 void flush_translation_cache_ram(void)
 {
   ibtc_clear();
@@ -3481,7 +3522,7 @@ void flush_translation_cache_ram(void)
 
   /* RAM block offsets are stored in the tag entries, where zero means "not
      translated yet". Never emit a block at offset zero, otherwise the first
-     block after a flush is translated again on every lookup. */
+     block after a flush is translated twice. */
   last_ram_translation_ptr = ram_translation_cache + RAM_CACHE_START_OFFSET;
   ram_translation_ptr = ram_translation_cache + RAM_CACHE_START_OFFSET;
 

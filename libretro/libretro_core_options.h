@@ -115,7 +115,7 @@ struct retro_core_option_definition option_defs_us[] = {
    {
       "gpsp_rtc_time_source",
       "RTC Time Source",
-      "Selects the clock used by RTC-enabled cartridges. Deterministic advances with emulated frames and is preserved in save states. System Clock follows the host clock, including time elapsed while content is not running.",
+      "Selects the clock used by RTC-enabled cartridges. Deterministic advances with emulated frames and is preserved in save states. System Clock follows the frontend's clock in the time zone from content load; during netplay and replays it advances with emulated frames.",
       {
          { "deterministic", "Deterministic" },
          { "system",        "System Clock" },
@@ -126,10 +126,11 @@ struct retro_core_option_definition option_defs_us[] = {
    {
       "gpsp_serial",
       "Link Cable Connectivity",
-      "Configures the serial (Link Cable) connection. Automatic will pick up a reasonable support for most known games.",
+      "Configures the serial (Link Cable) connection. Automatic will pick up a reasonable support for most known games, and the link cable when the frontend runs several consoles together.",
       {
          { "auto",     "Automatic" },
          { "disabled", "Disabled" },
+         { "cable",    "Link Cable" },
          { "rfu",      "GBA Wireless Adapter" },
          { "mul_poke", "Link Cable - Pokemon Gen3 mode" },
          { "mul_aw1",  "Link Cable - Advance Wars 1 mode" },

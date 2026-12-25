@@ -104,6 +104,10 @@ typedef enum
   /* Machine defined storage */
   REG_USERDEF       = 32,
 
+  /* 16 bytes, one for each 32 palette colors: set by palette stores,
+     cleared by the renderer. Takes four slots. */
+  PAL_UPDATED       = 48,
+
   REG_MAX           = 64
 } ext_reg_numbers;
 
@@ -117,6 +121,9 @@ u32 check_and_raise_interrupts(void);
 cpu_alert_type check_interrupt(void);
 cpu_alert_type flag_interrupt(irq_type irq_raised);
 void set_cpu_mode(cpu_mode_type new_mode);
+/* An ARM LDM/STM with the S bit that transfers the user registers (an STM,
+   or an LDM without the PC), for the dynarecs: runs it on reg[]. */
+void function_cc execute_arm_block_user(u32 opcode, u32 pc);
 
 u32 function_cc execute_load_u8(u32 address);
 u32 function_cc execute_load_u16(u32 address);
@@ -139,7 +146,6 @@ bool cpu_read_savestate(const u8 *src);
 
 u8 function_cc *block_lookup_address_arm(u32 pc);
 u8 function_cc *block_lookup_address_thumb(u32 pc);
-u8 function_cc *block_lookup_address_dual(u32 pc);
 bool translate_block_arm(u32 pc, bool ram_region);
 bool translate_block_thumb(u32 pc, bool ram_region);
 

@@ -49,6 +49,7 @@ void execute_swi(u32 pc);
 void a64_cheat_hook(void);
 
 u32 execute_spsr_restore(u32 address);
+void a64_execute_block_user(u32 opcode, u32 pc);
 void execute_store_cpsr(u32 new_cpsr, u32 store_mask);
 void execute_store_spsr(u32 new_spsr, u32 store_mask);
 
@@ -333,6 +334,12 @@ u32 arm_to_a64_reg[] =
     generate_indirect_branch_arm();                                           \
   }                                                                           \
 
+/* (see arm_test_spsr_restore_check) */
+#define arm_test_spsr_restore()                                               \
+  generate_load_pc(reg_a0, (pc + 4));                                         \
+  generate_function_call(execute_spsr_restore);                               \
+  generate_indirect_branch_dual()                                             \
+
 #define check_store_reg_pc_flags(reg_index)                                   \
   if(reg_index == REG_PC)                                                     \
   {                                                                           \
@@ -511,6 +518,12 @@ u32 arm_to_a64_reg[] =
 
 #define generate_shift_reg(arm_reg, name, flags_op)                           \
   u32 rs = ((opcode >> 8) & 0x0F);                                            \
+  /* Only the bottom byte of rs counts (a shift by 256 is no shift) */        \
+  check_load_reg_pc(arm_reg_a1, rs, 8);                                       \
+  /* Rm = PC reads PC + 12 (index 15 is a scratch register, not the PC) */    \
+  check_load_reg_pc(arm_reg_a2, rm, 12);                                      \
+  aa64_emit_andi(reg_a1, arm_to_a64_reg[rs], 0, 7);  /* & 0xFF */             \
+  rs = arm_reg_a1;                                                            \
   generate_shift_reg_##name##_##flags_op(rm, rs);                             \
   rm = arm_reg                                                                \
 
@@ -1072,7 +1085,7 @@ u32 execute_spsr_restore_body(u32 address)
 #define generate_op_mvns_imm(_rd, _rn)                                        \
   generate_load_imm(_rd, (~imm));                                             \
   aa64_emit_movlo(reg_n_cache, (~(imm)) >> 31);                               \
-  aa64_emit_movlo(reg_z_cache, (~(imm)) ? 1 : 0);                             \
+  aa64_emit_movlo(reg_z_cache, (~(imm)) ? 0 : 1);                             \
 
 #define generate_op_mov_reg(_rd, _rn, _rm)                                    \
   aa64_emit_mov(_rd, _rm)                                                     \
@@ -1115,12 +1128,12 @@ u32 execute_spsr_restore_body(u32 address)
 
 
 #define arm_generate_op_load_yes()                                            \
-  generate_load_reg_pc(reg_a1, rn, 8)                                         \
+  generate_load_reg_pc(reg_a1, rn, arm_data_proc_rn_pc())                     \
 
 #define arm_generate_op_load_no()                                             \
 
 #define arm_op_check_yes()                                                    \
-  check_load_reg_pc(arm_reg_a1, rn, 8)                                        \
+  check_load_reg_pc(arm_reg_a1, rn, arm_data_proc_rn_pc())                    \
 
 #define arm_op_check_no()                                                     \
 
@@ -1266,6 +1279,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
   generate_load_reg(reg_a0, rm)                                               \
 
 #define arm_psr_load_new_imm()                                                \
+  ror(imm, imm, imm_ror);                                                     \
   generate_load_imm(reg_a0, imm)                                              \
 
 #define arm_psr_store_cpsr(op_type)                                           \
@@ -1383,16 +1397,35 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
   generate_function_call(execute_aligned_load32);                             \
   generate_store_reg(reg_res, i)                                              \
 
+/* The aligned load handlers take the PC from memory when a load leaves
+   mapped memory. Loads through the stack pointer skip it. */
+#define block_memory_pc_load(base)                                            \
+  if((base) != REG_SP)                                                        \
+  {                                                                           \
+    generate_load_pc(reg_a1, (pc));                                           \
+    aa64_emit_str(reg_a1, reg_base, REG_PC);                                  \
+  }                                                                           \
+
+#define block_memory_pc_store(base)                                           \
+
 #define arm_block_memory_store()                                              \
   generate_load_reg_pc(reg_a1, i, 8);                                         \
   generate_function_call(execute_aligned_store32)                             \
 
+/* (see arm_block_memory_s) */
+#define arm_block_memory_user()                                               \
+  generate_load_imm(reg_a0, opcode);                                          \
+  generate_load_pc(reg_a1, pc);                                               \
+  generate_function_call(a64_execute_block_user)                              \
+
 #define arm_block_memory_final_load(writeback_type)                           \
   arm_block_memory_load()                                                     \
 
+/* (The last register stored can be the PC: it stores the STM's address + 12,
+   as the ARM32 and x86 dynarecs do.) */
 #define arm_block_memory_final_store(writeback_type)                          \
   generate_load_pc(reg_a2, (pc + 4));                                         \
-  generate_load_reg(reg_a1, i)                                                \
+  generate_load_reg_pc(reg_a1, i, 12);                                        \
   arm_block_memory_writeback_post_store(writeback_type);                      \
   generate_function_call(execute_store_u32);                                  \
 
@@ -1445,6 +1478,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
                                                                               \
   arm_block_memory_offset_##offset_type();                                    \
   arm_block_memory_writeback_pre_##access_type(writeback_type);               \
+  block_memory_pc_##access_type(rn);                                          \
                                                                               \
   {                                                                           \
     aa64_emit_andi(reg_save0, reg_save0, 30, 29);  /* clear 2 LSB */          \
@@ -1480,10 +1514,12 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
   arm_decode_swap();                                                          \
   cycle_count += 3;                                                           \
   generate_load_reg(reg_a0, rn);                                              \
+  generate_load_pc(reg_a1, (pc));                                             \
   generate_function_call(execute_load_##type);                                \
   generate_load_reg(reg_a1, rm);                                              \
   generate_store_reg(reg_res, rd);                                            \
   generate_load_reg(reg_a0, rn);                                              \
+  generate_load_pc(reg_a2, (pc + 4));                                         \
   generate_function_call(execute_store_##type);                               \
 }                                                                             \
 
@@ -1599,6 +1635,9 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
 #define thumb_generate_shift_reg(name)                                        \
 {                                                                             \
   u32 original_rd = rd;                                                       \
+  /* Only the bottom byte of rs counts (a shift by 256 is no shift) */        \
+  aa64_emit_andi(reg_a1, arm_to_a64_reg[rs], 0, 7);  /* & 0xFF */             \
+  rs = arm_reg_a1;                                                            \
   if(check_generate_c_flag)                                                   \
   {                                                                           \
     generate_shift_reg_##name##_flags(rd, rs);                                \
@@ -1731,6 +1770,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
                                                                               \
   thumb_block_address_preadjust_##pre_op(base_reg);                           \
   thumb_block_address_postadjust_##post_op(base_reg);                         \
+  block_memory_pc_##access_type(arm_base_reg);                                \
                                                                               \
   {                                                                           \
     aa64_emit_andi(reg_save0, reg_save0, 30, 29);  /* clear 2 LSB */          \
@@ -1863,7 +1903,10 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
    block_exits[block_exit_position].branch_target);                           \
   block_exit_position++                                                       \
 
+/* Match ARM32 dynarec Div and DivArm cycle costs (11 + 32 and 14 + 32
+ * cycles on top of the 64 the translator adds). */
 #define arm_hle_div(cpu_mode)                                                 \
+  cycle_count += 11 + 32;                                                     \
   aa64_emit_sdiv(reg_r3, reg_r0, reg_r1);                                     \
   aa64_emit_msub(reg_r1, reg_r0, reg_r1, reg_r3);                             \
   aa64_emit_mov(reg_r0, reg_r3);                                              \
@@ -1871,6 +1914,7 @@ u32 execute_store_cpsr_body(u32 _cpsr, u32 address, u32 store_mask)
   aa64_emit_csneg(reg_r3, reg_r3, reg_r3, ccode_ge);                          \
 
 #define arm_hle_div_arm(cpu_mode)                                             \
+  cycle_count += 14 + 32;                                                     \
   aa64_emit_sdiv(reg_r3, reg_r1, reg_r0);                                     \
   aa64_emit_msub(reg_r1, reg_r1, reg_r0, reg_r3);                             \
   aa64_emit_mov(reg_r0, reg_r3);                                              \

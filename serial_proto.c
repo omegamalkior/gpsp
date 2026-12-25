@@ -34,15 +34,19 @@
 #endif
 
 #define MAX_QPACK             128    // 1 packet per frame (~2 second buffer, maybe too big)
-#define MAX_FPACK             512    // ~2 words per frame (can accumulate up to 256 words per frame)
+#define MAX_FPACK            4096    // Words queued per peer (up to 255 words per packet)
 
 
 void netpacket_send(uint16_t client_id, const void *buf, size_t len);
 
+// The peers are kept in arrays of 4 (the cable has 4 ends): a frontend
+// client id past that (ie. with a spectator connected) has no slot.
+#define PEER_OK(id)   ((id) <= 3)
+
 static void pack16(u32 *buf, const u16 *data, size_t wcnt) {
   u32 i;
   for (i = 0; i < (wcnt+1)/2; i++)
-    buf[i] = netorder32((data[i*2] << 16) | (data[i*2+1]));
+    buf[i] = netorder32(((u32)data[i*2] << 16) | (data[i*2+1]));
 }
 static void unpack16(u16 *buf, const u32 *data, size_t wcnt) {
   u32 i;
@@ -65,6 +69,7 @@ static union {
       u16 data[MAX_QPACK][8];
       u16 state;
       u8 count;                  // Number of queued packets
+      u8 head;                   // Ring position of the oldest packet
       u8 recvd;                  // Whether we are sending any data
       u8 timeout;                // Number of frames since last heard from.
     } peer[4];                   // One of them not used really
@@ -72,6 +77,7 @@ static union {
     u16 checksum;
     u8 offset;                   // Current frame offset
     u8 hscnt;                    // Number of handshake tokens sent
+    u8 kacnt;                    // Frames since the last keepalive
     unsigned frcnt;              // Frame counter for events.
   } poke;
 
@@ -81,7 +87,8 @@ static union {
       u8 pstate;                 // Parsing state (packet parsing FSM)
       u16 data[MAX_FPACK];
       u16 count;                 // Number of queued bytes (full packets
-      u8 recvd;                  // Whether we are sending any data
+      u16 rdpos;                 // Start of the oldest queued frame
+      u16 recvd;                 // Position in the frame being sent (0: none)
       u8 timeout;                // Number of frames since last heard from.
     } peer[4];                   // One of them not used really
 
@@ -89,6 +96,15 @@ static union {
     unsigned frcnt;              // Frame counter for events.
   } aw;
 } serstate;
+
+// The Pokemon packet queues are rings (MAX_QPACK is a power of two): a
+// packet is unpacked once where it arrives and sent from there.
+#define MAX_QPACK_MASK        (MAX_QPACK - 1)
+// The packet a peer is sending (its oldest queued one) and its n-th one.
+#define SERPOKE_FRAME(i) \
+  (serstate.poke.peer[i].data[serstate.poke.peer[i].head])
+#define SERPOKE_QFRAME(i, n) \
+  (serstate.poke.peer[i].data[(serstate.poke.peer[i].head + (n)) & MAX_QPACK_MASK])
 
 // Serial-Poke: emulates (via fakes) the pokemon serial protocol.
 //
@@ -111,6 +127,7 @@ static union {
 #define SLAVE_IRQ_CYCLES_C   28672   // Aproximately every 1.7ms, ~9.5 per frame.
 #define SLAVE_IRQ_CYCLES_H  280064   // Aproximately every frame (16.66ms).
 #define MAX_FRAME_TIMEOUT      240   // After four seconds consider the peer gone.
+#define KEEPALIVE_FRAMES        60   // Tell our state at least once a second.
 
 // Pokemon protocol constants
 #define MASTER_HANDSHAKE    0x8FFF
@@ -194,12 +211,12 @@ void serialpoke_master_send(void) {
       serstate.poke.checksum = 0;
     }
     else {
-      serstate.poke.peer[0].data[0][serstate.poke.offset-1] = mvalue;
+      SERPOKE_FRAME(0)[serstate.poke.offset-1] = mvalue;
       serstate.poke.checksum += mvalue;
 
       for (i = 1; i <= 3; i++) {
         if (serstate.poke.peer[i].recvd) {
-          u16 w = serstate.poke.peer[i].data[0][serstate.poke.offset-1];
+          u16 w = SERPOKE_FRAME(i)[serstate.poke.offset-1];
           serstate.poke.checksum += w;
           write_ioreg(REG_SIOMULTI0 + i, w);
         }
@@ -209,24 +226,21 @@ void serialpoke_master_send(void) {
 
       if (serstate.poke.offset++ >= 8) {
         // Send packet data
-        if (ismemzero(serstate.poke.peer[0].data[0], sizeof(serstate.poke.peer[0].data[0]))) {
+        if (ismemzero(SERPOKE_FRAME(0), sizeof(SERPOKE_FRAME(0)))) {
           SRPT_DEBUG_LOG("Skip empty frame, just sending status instead.\n");
           serialpoke_senddata(STATE_CONNECTED, NULL);
         } else {
           SRPT_DEBUG_LOG("Sending packet as master [%04x, %04x, ...]\n",
-                         serstate.poke.peer[0].data[0][0], serstate.poke.peer[0].data[0][1]);
-          serialpoke_senddata(STATE_CONNECTED, serstate.poke.peer[0].data[0]);
+                         SERPOKE_FRAME(0)[0], SERPOKE_FRAME(0)[1]);
+          serialpoke_senddata(STATE_CONNECTED, SERPOKE_FRAME(0));
         }
 
         serstate.poke.offset = 0;
         // Consume data packet.
         for (i = 1; i <= 3; i++) {
-          if (serstate.poke.peer[i].recvd) {
-            if (--serstate.poke.peer[i].count) {
-              memmove(serstate.poke.peer[i].data[0],
-                      serstate.poke.peer[i].data[1],
-                      serstate.poke.peer[i].count * 8 * sizeof(u16));
-            }
+          if (serstate.poke.peer[i].recvd && serstate.poke.peer[i].count) {
+            serstate.poke.peer[i].head = (serstate.poke.peer[i].head + 1) & MAX_QPACK_MASK;
+            serstate.poke.peer[i].count--;
           }
         }
       }
@@ -236,6 +250,18 @@ void serialpoke_master_send(void) {
 
 void serialpoke_frame_update(void) {
   u32 i;
+
+  if (!PEER_OK(netplay_client_id))
+    return;
+
+  // Packets only go out while the game is using the link: a game that stops
+  // for a while (ie. saving after a trade) would read as gone on the other
+  // consoles after MAX_FRAME_TIMEOUT. Keep reminding them of our state.
+  if (++serstate.poke.kacnt >= KEEPALIVE_FRAMES) {
+    serstate.poke.kacnt = 0;
+    serialpoke_senddata(serstate.poke.peer[netplay_client_id].state, NULL);
+  }
+
   for (i = 0; i <= 3; i++) {
     if (i != netplay_client_id)
       if (serstate.poke.peer[i].timeout++ >= MAX_FRAME_TIMEOUT)
@@ -245,6 +271,8 @@ void serialpoke_frame_update(void) {
 
 bool serialpoke_update(unsigned cycles) {
   u32 i;
+  if (!PEER_OK(netplay_client_id))
+    return false;
   serstate.poke.frcnt += cycles;
 
   // During handshake we tipically receive one serial transaction per frame.
@@ -326,11 +354,11 @@ bool serialpoke_update(unsigned cycles) {
           serstate.poke.offset++;
         }
         else {
-          serstate.poke.peer[netplay_client_id].data[0][serstate.poke.offset-1] = nw;
+          SERPOKE_FRAME(netplay_client_id)[serstate.poke.offset-1] = nw;
 
           for (i = 0; i <= 3; i++) {
             if (serstate.poke.peer[i].recvd) {
-              u16 w = serstate.poke.peer[i].data[0][serstate.poke.offset-1];
+              u16 w = SERPOKE_FRAME(i)[serstate.poke.offset-1];
               write_ioreg(REG_SIOMULTI0 + i, w);
               serstate.poke.checksum += w;
             }
@@ -340,24 +368,22 @@ bool serialpoke_update(unsigned cycles) {
 
           if (serstate.poke.offset++ >= 8) {
             // Send packet data
-            if (ismemzero(serstate.poke.peer[netplay_client_id].data[0],
-                          sizeof(serstate.poke.peer[netplay_client_id].data[0]))) {
+            if (ismemzero(SERPOKE_FRAME(netplay_client_id),
+                          sizeof(SERPOKE_FRAME(netplay_client_id)))) {
               SRPT_DEBUG_LOG("Skip empty frame, just sending status instead.\n");
               serialpoke_senddata(STATE_CONNECTED, NULL);
             } else {
               SRPT_DEBUG_LOG("Sending packet as slave [%04x, %04x, ...]\n",
-                             serstate.poke.peer[netplay_client_id].data[0][0],
-                             serstate.poke.peer[netplay_client_id].data[0][1]);
-              serialpoke_senddata(STATE_CONNECTED, serstate.poke.peer[netplay_client_id].data[0]);
+                             SERPOKE_FRAME(netplay_client_id)[0],
+                             SERPOKE_FRAME(netplay_client_id)[1]);
+              serialpoke_senddata(STATE_CONNECTED, SERPOKE_FRAME(netplay_client_id));
             }
 
             serstate.poke.offset = 0;
             for (i = 0; i <= 3; i++) {
-              if (serstate.poke.peer[i].recvd) {
-                if (--serstate.poke.peer[i].count)
-                  memmove(serstate.poke.peer[i].data[0],
-                          serstate.poke.peer[i].data[1],
-                          serstate.poke.peer[i].count * 8 * sizeof(u16));
+              if (serstate.poke.peer[i].recvd && serstate.poke.peer[i].count) {
+                serstate.poke.peer[i].head = (serstate.poke.peer[i].head + 1) & MAX_QPACK_MASK;
+                serstate.poke.peer[i].count--;
               }
             }
           }
@@ -372,6 +398,8 @@ bool serialpoke_update(unsigned cycles) {
 void serialpoke_net_receive(const void* buf, size_t len, uint16_t client_id) {
   // MPK1 header, sanity checking.
   const u32 *pkt = (u32*)buf;
+  if (!PEER_OK(client_id))
+    return;
   if (len == 24 && netorder32(pkt[0]) == NET_SERPOKE_HEADER) {
     const unsigned count = serstate.poke.peer[client_id].count;
     const u32 flags = netorder32(pkt[1]);
@@ -383,7 +411,7 @@ void serialpoke_net_receive(const void* buf, size_t len, uint16_t client_id) {
                    client_id, serstate.poke.peer[client_id].state);
 
     if ((flags & 0x80000000) && count < MAX_QPACK) {
-      unpack16(serstate.poke.peer[client_id].data[count], &pkt[2], 8);
+      unpack16(SERPOKE_QFRAME(client_id, count), &pkt[2], 8);
       serstate.poke.peer[client_id].count++;
     }
     else if ((flags & 0x80000000)) {
@@ -416,11 +444,13 @@ void serialpoke_net_receive(const void* buf, size_t len, uint16_t client_id) {
 #define PACK_TAIL_SZ   (serial_mode == SERIAL_MODE_SERIAL_AW1 ? 1 : 2)
 
 static void serialaw_senddata(u16 cmd, u8 state, const u16 *packet, size_t wcnt) {
-  u32 flags = (cmd << 16) | (state << 8) | wcnt;
-  u32 pkt[2 + 128] = {
-    netorder32(NET_SERADWR_HEADER),  // Header magic
-    netorder32(flags),               // Current device state
-  };
+  u32 pkt[2 + 128];
+  u32 flags;
+  if (wcnt > 255)
+    wcnt = 255;
+  flags = ((u32)cmd << 16) | ((u32)state << 8) | (u32)wcnt;
+  pkt[0] = netorder32(NET_SERADWR_HEADER);  // Header magic
+  pkt[1] = netorder32(flags);               // Current device state
   pack16(&pkt[2], packet, wcnt);
 
   netpacket_send(RETRO_NETPACKET_BROADCAST, pkt, 8 + wcnt * 2);
@@ -435,6 +465,26 @@ static bool empty_awpeers() {
   return true;
 }
 
+// A remote peer's queue holds whole frames in data[rdpos..count): a frame is
+// unpacked once where it arrives and sent from there. Consuming one only
+// moves rdpos; the queue goes back to the start of the buffer once empty,
+// and its frames move there only if an arriving one would not fit.
+static void serialaw_peer_pop(u32 i, u32 words) {
+  serstate.aw.peer[i].rdpos += words;
+  if (serstate.aw.peer[i].rdpos >= serstate.aw.peer[i].count)
+    serstate.aw.peer[i].rdpos = serstate.aw.peer[i].count = 0;
+}
+
+static void serialaw_peer_make_room(u32 i, u32 words) {
+  if (serstate.aw.peer[i].count + words >= MAX_FPACK && serstate.aw.peer[i].rdpos) {
+    serstate.aw.peer[i].count -= serstate.aw.peer[i].rdpos;
+    memmove(&serstate.aw.peer[i].data[0],
+            &serstate.aw.peer[i].data[serstate.aw.peer[i].rdpos],
+            serstate.aw.peer[i].count * sizeof(u16));
+    serstate.aw.peer[i].rdpos = 0;
+  }
+}
+
 static u16 process_awpeer_val(u32 i) {
   // Send pending or ongoing frames.
   if (!serstate.aw.peer[i].recvd && serstate.aw.peer[i].count)
@@ -443,17 +493,16 @@ static u16 process_awpeer_val(u32 i) {
   if (serstate.aw.peer[i].recvd) {
     // Buffer contains: Packet-Size + payload (cmd, internal-size, word0, word1... wordN-1, wordN)
 
-    const u16 numw = serstate.aw.peer[i].data[0];
+    const u16 *frame = &serstate.aw.peer[i].data[serstate.aw.peer[i].rdpos];
+    const u16 numw = frame[0];
     if (serstate.aw.peer[i].recvd >= numw) {
-      u16 ret = serstate.aw.peer[i].data[serstate.aw.peer[i].recvd];
+      u16 ret = frame[serstate.aw.peer[i].recvd];
       serstate.aw.peer[i].recvd = 0;
-      serstate.aw.peer[i].count -= (numw+1);
-      memmove(&serstate.aw.peer[i].data[0], &serstate.aw.peer[i].data[numw+1],
-              serstate.aw.peer[i].count * sizeof(u16));
+      serialaw_peer_pop(i, numw + 1);
       return ret;
     }
     else
-      return serstate.aw.peer[i].data[serstate.aw.peer[i].recvd++];
+      return frame[serstate.aw.peer[i].recvd++];
   }
 
   return 0;
@@ -467,16 +516,15 @@ static u16 process_awpeer(u32 i) {
   if (serstate.aw.peer[i].recvd) {
     // Buffer contains: Packet-Size + payload (cmd, internal-size, word0, word1... wordN-1, wordN)
 
-    const u16 numw = serstate.aw.peer[i].data[0];
+    const u16 *frame = &serstate.aw.peer[i].data[serstate.aw.peer[i].rdpos];
+    const u16 numw = frame[0];
     if (serstate.aw.peer[i].recvd > numw) {
       serstate.aw.peer[i].recvd = 0;
-      serstate.aw.peer[i].count -= (numw+1);
-      memmove(&serstate.aw.peer[i].data[0], &serstate.aw.peer[i].data[numw+1],
-              serstate.aw.peer[i].count * sizeof(u16));
+      serialaw_peer_pop(i, numw + 1);
       return CMD_NONE;
     }
     else
-      return serstate.aw.peer[i].data[serstate.aw.peer[i].recvd++];
+      return frame[serstate.aw.peer[i].recvd++];
   }
   else
     return (serstate.aw.peer[0].pstate == PSTATE_COMMANDS &&
@@ -509,9 +557,13 @@ void serialaw_master_send(void) {
     if (mvalue >= 0x8000 && mvalue <= 0x9F00) {
       for (i = 1; i <= 3; i++)
         write_ioreg(REG_SIOMULTI0 + i, process_awpeer_val(i) ?: (mvalue & 0xFC00));
-      if (mvalue & 0x3FF)
+      if (mvalue & 0x3FF) {
+        if (serstate.aw.peer[0].count >= 255) {
+          serialaw_senddata(serstate.aw.lastcmd, STATE_INTERSYNC, serstate.aw.peer[0].data, serstate.aw.peer[0].count);
+          serstate.aw.peer[0].count = 0;
+        }
         serstate.aw.peer[0].data[serstate.aw.peer[0].count++] = mvalue;
-      else {
+      } else {
         serialaw_senddata(serstate.aw.lastcmd, STATE_INTERSYNC, serstate.aw.peer[0].data, serstate.aw.peer[0].count);
         serstate.aw.peer[0].count = 0;
       }
@@ -569,6 +621,8 @@ void serialaw_master_send(void) {
 
 bool serialaw_update(unsigned cycles) {
   u32 i;
+  if (!PEER_OK(netplay_client_id))
+    return false;
   serstate.aw.frcnt += cycles;
 
   // During sync it's one per frame, otherwise ~2 per frame.
@@ -608,9 +662,14 @@ bool serialaw_update(unsigned cycles) {
         for (i = 0; i <= 3; i++)
           if (i != netplay_client_id)
             write_ioreg(REG_SIOMULTI0 + i, process_awpeer_val(i) ?: (mdata & 0xFC00));
-        if (mdata & 0x3FF)
+        if (mdata & 0x3FF) {
+          if (serstate.aw.peer[netplay_client_id].count >= 255) {
+            serialaw_senddata(serstate.aw.lastcmd, STATE_INTERSYNC,
+                              serstate.aw.peer[netplay_client_id].data, serstate.aw.peer[netplay_client_id].count);
+            serstate.aw.peer[netplay_client_id].count = 0;
+          }
           serstate.aw.peer[netplay_client_id].data[serstate.aw.peer[netplay_client_id].count++] = mdata;
-        else {
+        } else {
           serialaw_senddata(serstate.aw.lastcmd, STATE_INTERSYNC,
                             serstate.aw.peer[netplay_client_id].data, serstate.aw.peer[netplay_client_id].count);
           serstate.aw.peer[netplay_client_id].count = 0;
@@ -679,6 +738,8 @@ bool serialaw_update(unsigned cycles) {
 void serialaw_net_receive(const void* buf, size_t len, uint16_t client_id) {
   // MAW1 header, sanity checking.
   const u32 *pkt = (u32*)buf;
+  if (!PEER_OK(client_id))
+    return;
   if (len >= 8 && netorder32(pkt[0]) == NET_SERADWR_HEADER) {
     const u32 flags = netorder32(pkt[1]);
     const u16 cmd = flags >> 16;
@@ -692,6 +753,7 @@ void serialaw_net_receive(const void* buf, size_t len, uint16_t client_id) {
 
     if (ste == STATE_INTERSYNC) {
       if (cnt >= 2 && len == cnt * 2 + 8) {
+        serialaw_peer_make_room(client_id, cnt + 1);
         if (serstate.aw.peer[client_id].count + cnt + 1 < MAX_FPACK) {
           serstate.aw.peer[client_id].data[serstate.aw.peer[client_id].count++] = cnt;
           unpack16(&serstate.aw.peer[client_id].data[serstate.aw.peer[client_id].count], &pkt[2], cnt);
@@ -703,6 +765,7 @@ void serialaw_net_receive(const void* buf, size_t len, uint16_t client_id) {
     }
     else if (ste == STATE_PACKETXG) {
       if (cnt >= 2 && len == cnt * 2 + 8) {
+        serialaw_peer_make_room(client_id, cnt + 2);
         if (serstate.aw.peer[client_id].count + cnt + 2 < MAX_FPACK) {
           // We insert this in the queue, adding a header for length.
           // Also the command value (should be 0x4FFF) is inserted too.

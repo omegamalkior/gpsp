@@ -79,6 +79,7 @@ typedef struct
 typedef enum
 {
   REG_DISPCNT = 0x00,
+  REG_GRNSWP = 0x01,
   REG_DISPSTAT = 0x02,
   REG_VCOUNT = 0x03,
   REG_BG0CNT = 0x04,
@@ -180,7 +181,7 @@ typedef enum
   REG_SIOMULTI3 = 0x93,
   REG_SIOCNT = 0x94,
   REG_SIOMLT_SEND = 0x95,
-  REG_SIODATA8 = 0x96,
+  REG_SIODATA8 = 0x95,
   // Key input
   REG_P1 = 0x098,
   REG_P1CNT = 0x099,
@@ -330,6 +331,9 @@ s32 load_bios(char *name);
 void init_memory(void);
 void init_gamepak_buffer(void);
 void rtc_set_time_source(rtc_time_source_type source);
+void rtc_set_calendar(const struct retro_calendar_time_interface *calendar);
+void rtc_carry_elapsed_time(void);
+void rtc_frame_update(void);
 bool gamepak_must_swap(void);
 void memory_term(void);
 u8 *load_gamepak_page(u32 physical_index);
